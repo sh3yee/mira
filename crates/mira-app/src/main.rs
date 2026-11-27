@@ -566,8 +566,11 @@ impl Viewer {
     /// 在资源管理器里定位当前图片（选中该文件）。
     fn open_in_explorer(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
+        // 分开传参：把 `/select,` 和路径作为两个 argv。若拼成一个带引号的参数，
+        // Rust 会为内嵌的 `"` 做转义，explorer 解析失败后会回落到桌面。
         let result = std::process::Command::new("explorer")
-            .arg(format!("/select,\"{}\"", path.display()))
+            .arg("/select,")
+            .arg(&path)
             .spawn();
         if result.is_err() {
             self.toast = Some("打开文件夹失败".to_owned());
