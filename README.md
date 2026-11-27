@@ -82,6 +82,10 @@ cargo test -p mira-core
 
 `--bench` / `--bench-fps` 是 exe 的隐藏模式，正常使用不受影响；输出形如 `MIRA_BENCH first_frame_ms=... window_ms=... decode_ms=...`。
 
+## 变更记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 文档
 
 - `docs/REQUIREMENTS.md` — 需求 v1.0（已定稿）
