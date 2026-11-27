@@ -853,12 +853,19 @@ fn fitted_window_size(info: decode::ImageSize, display: (f32, f32)) -> (f32, f32
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let Some(first) = args.first() else {
-        eprintln!("usage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default");
+        eprintln!(
+            "Mira {} — 极简看图器\nusage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default | mira --version",
+            env!("CARGO_PKG_VERSION")
+        );
         std::process::exit(2);
     };
     let first = PathBuf::from(first);
 
     if let Some(flag) = first.to_str() {
+        if matches!(flag, "--version" | "-v" | "-V") {
+            println!("Mira {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         let quiet = args
             .iter()
             .any(|arg| arg.to_str() == Some("--quiet") || arg.to_str() == Some("--silent"));

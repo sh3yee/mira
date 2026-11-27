@@ -18,6 +18,7 @@ cargo build --release -p mira-app
 
 ```bash
 target/release/mira.exe <图片路径>
+mira.exe --version
 ```
 
 操作：滚轮缩放（光标为锚点）、拖拽平移、双击切换 适应窗口 ↔ 1:1、`+`/`-` 缩放、`0` 适应窗口、`1` 原始大小、`↑`/`↓`（或 `←`/`→`）同目录翻页、`Delete` 删除到回收站、`F2` 重命名、`Ctrl+E` 在资源管理器里定位当前图片、Esc 关闭；拖顶栏移动窗口、双击顶栏最大化、边缘拖拽缩放。
@@ -40,6 +41,16 @@ mira.exe --uninstall    # 全部撤销（「设置 → 应用」里也能卸载�
 安装后资源管理器里对图片右键会多出「用 Mira 打开」和「用 Mira 设为默认打开方式」；后者会打开 Windows 的默认应用设置页并定位到 Mira（Windows 不允许程序静默抢默认，只能引导）。
 
 安装/卸载本身是 GUI 程序，成功/失败用消息框提示；脚本里加 `--quiet`（或 `MIRA_SILENT=1`）改成只打印。
+
+## 分发包
+
+```powershell
+./packaging/package.ps1   # 需要先 cargo build -p mira-app --release
+```
+
+产物 `dist/Mira-<version>-win64.zip`（`Mira.exe` + `install.cmd` + `uninstall.cmd` + `README.txt`）和同名 `.sha256`。对方解压后双击 `install.cmd` 即可，不需要管理员权限。
+
+推 `v*` tag 时 `.github/workflows/release.yml` 会在 windows-latest 上跑测试、构建、打包，并把 zip 挂到 GitHub Release；也可以在 Actions 页面手动触发，只取 artifact 不发布。
 
 ## 文件关联（单独注册）
 
