@@ -24,7 +24,7 @@
 | 视图 | 适应窗口 ↔ 1:1 ↔ 自由缩放（滚轮，光标为锚点）；拖拽平移；Esc 关闭 |
 | 大图 | 解码后按视口降采样绘制，50MP 不卡，100MP 不崩 |
 | 写操作 | 删除到回收站（Delete，无确认弹窗）；F2 内联重命名（支持中文 IME） |
-| 分发 | 便携单 exe；`--install`/`--uninstall` 免管理员安装到 `%LOCALAPPDATA%\Mira`（开始菜单、右键菜单、卸载项）；`--register`/`--unregister` 单独写 HKCU 文件关联（jpg/jpeg/png/webp/bmp/gif/ico） |
+| 分发 | 便携单 exe；`--install`/`--uninstall` 免管理员安装到 `%LOCALAPPDATA%\Mira`（开始菜单、右键菜单、卸载项）；`--register`/`--unregister` 单独写 HKCU 文件关联（jpg/jpeg/png/webp/bmp/gif/ico）；无参数启动弹系统文件选择框 |
 
 ### P1（v0 后尽快）
 

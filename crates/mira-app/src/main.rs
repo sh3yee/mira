@@ -850,8 +850,105 @@ fn fitted_window_size(info: decode::ImageSize, display: (f32, f32)) -> (f32, f32
     )
 }
 
+#[cfg(windows)]
+fn center_next_dialog() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+        SetForegroundWindow, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    struct Ctx {
+        pid: u32,
+        hwnd: HWND,
+    }
+
+    unsafe extern "system" fn find_dialog(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != ctx.pid {
+            return 1;
+        }
+        let mut class = [0u16; 32];
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "#32770" {
+            ctx.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    // rfd 的对话框没有 owner，系统会把 960×540 的对话框摆在屏幕左上角。
+    // 这里等它出现后挪到屏幕正中；用本进程的 DPI 上下文计算，混合 DPI 也不会偏。
+    std::thread::spawn(|| {
+        let mut ctx = Ctx {
+            pid: std::process::id(),
+            hwnd: std::ptr::null_mut(),
+        };
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            unsafe { EnumWindows(Some(find_dialog), &mut ctx as *mut Ctx as LPARAM) };
+            if !ctx.hwnd.is_null() {
+                break;
+            }
+        }
+        if ctx.hwnd.is_null() {
+            return;
+        }
+        // 没有 owner 的对话框可能开在别的窗口后面，先把它提到前台。
+        unsafe { SetForegroundWindow(ctx.hwnd) };
+        // 文件对话框会恢复上次的位置，恢复动作发生在我们第一次移动之后，
+        // 所以多摆几次，最后一次盖过它的恢复。
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            unsafe {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(ctx.hwnd, &mut rect) == 0 {
+                    return;
+                }
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                let cx = GetSystemMetrics(SM_CXSCREEN);
+                let cy = GetSystemMetrics(SM_CYSCREEN);
+                SetWindowPos(
+                    ctx.hwnd,
+                    std::ptr::null_mut(),
+                    (cx - width) / 2,
+                    (cy - height) / 2,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    });
+}
+
+fn pick_image() -> Option<PathBuf> {
+    #[cfg(windows)]
+    center_next_dialog();
+    rfd::FileDialog::new()
+        .set_title("Mira — 选择图片")
+        .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp", "gif", "ico"])
+        .pick_file()
+}
+
 fn main() {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.is_empty() {
+        // 从开始菜单启动时没有图片参数：弹系统文件选择框，选完直接打开。
+        match pick_image() {
+            Some(path) => args.push(path.into_os_string()),
+            None => return,
+        }
+    }
     let Some(first) = args.first() else {
         eprintln!(
             "Mira {} — 极简看图器\nusage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default | mira --version",
