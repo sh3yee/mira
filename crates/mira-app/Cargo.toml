@@ -16,3 +16,6 @@ image = "0.25"
 mira-core.workspace = true
 unicode-segmentation = "1"
 windows-registry = "0.5"
+
+[build-dependencies]
+winres = "0.1"

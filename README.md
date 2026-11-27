@@ -1,5 +1,7 @@
 # Mira
 
+<img src="assets/mira.png" width="96" alt="Mira">
+
 双击即开的极简看图器：无边框、无广告、无冗余功能，只把「看」做到极致。
 
 - 技术：纯 Rust + [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 0.2.2（Apache-2.0），Windows 走 D3D11
