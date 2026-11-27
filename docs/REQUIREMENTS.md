@@ -28,10 +28,10 @@
 
 ### P1（v0 后尽快）
 
-- [x] 窗口位置/大小/最大化记忆（`%LOCALAPPDATA%\Mira\window.txt`，含跨屏有效性校验）
+- [x] 窗口位置/大小/最大化记忆（`%LOCALAPPDATA%\Mira\window.txt`；只恢复主屏上的记忆，副屏窗口回落主屏居中）
 - [x] 「设为默认打开方式」引导（右键菜单 + `--set-default` 打开系统设置页）
-- [ ] 「打开所在文件夹」
-- [ ] 亮/暗主题跟随系统
+- [x] 「打开所在文件夹」（`Ctrl+E`，`explorer /select` 定位当前文件）
+- [x] 亮/暗主题跟随系统（`gpui::WindowAppearance` + `observe_window_appearance`，亮色下索引线转黑）
 
 ### v1 候选
 
@@ -83,4 +83,6 @@
   - 结果：exe 5.5MB；48MP 首帧 416ms（同步解码口径）；连续缩放 60fps；内存 WS 108MB；无边框与原生边缘缩放验证通过。详见 `spikes/001-gpui-shell/README.md`
 - [x] 拆 `mira-core` / `mira-app`；打开时序改为「窗口先出 + 后台解码」（21 个单测通过）
 - [x] 索引条 + 前后张预加载（实测翻页全部命中缓存）+ Delete 删除 + F2 重命名 + `--register` 文件关联
-- [ ] 写 bench 固化性能线；「打开所在文件夹」、主题跟随系统（P1 剩余）
+- [x] 免管理员安装/卸载 + 右键菜单 + 窗口几何记忆
+- [x] P1 全部完成：打开所在文件夹（Ctrl+E）、亮/暗主题跟随系统
+- [ ] 写 bench 固化性能线（20MP <300ms / 50MP <1s / 60fps / <120MB）

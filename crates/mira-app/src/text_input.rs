@@ -5,10 +5,10 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
-    point, prelude::*, px, relative, rgb, size,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
+    point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -56,11 +56,13 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// 跟随主题的文字/光标颜色
+    color: Hsla,
 }
 
 impl TextInput {
     /// 新建并全选初始内容（重命名时直接输入即可覆盖原名）。
-    pub fn new(initial: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    pub fn new(initial: impl Into<SharedString>, color: Hsla, cx: &mut Context<Self>) -> Self {
         let content: SharedString = initial.into();
         let end = content.len();
         Self {
@@ -72,6 +74,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            color,
         }
     }
 
@@ -443,11 +446,8 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) = if content.is_empty() {
-            ("".into(), hsla(0., 0., 1., 0.9))
-        } else {
-            (content, style.color)
-        };
+        let text_color = input.color;
+        let display_text = content;
 
         let run = TextRun {
             len: display_text.len(),
@@ -492,7 +492,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0xffffff),
+                    text_color,
                 )),
             )
         } else {
@@ -572,7 +572,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .line_height(px(22.))
             .text_size(px(15.))
-            .text_color(rgb(0xe8e8e8))
+            .text_color(self.color)
             .child(
                 div()
                     .h(px(22. + 2. * 2.))

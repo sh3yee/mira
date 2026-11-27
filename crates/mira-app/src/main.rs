@@ -10,6 +10,7 @@ mod assoc;
 mod install;
 mod state;
 mod text_input;
+mod theme;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -27,10 +28,8 @@ use image::RgbaImage;
 use mira_core::{decode, fileops, resize, scan, view};
 
 use crate::text_input::TextInput;
+use crate::theme::Palette;
 
-const BG: u32 = 0x141414;
-/// 索引条里当前项的蓝色
-const ACCENT: u32 = 0x7cb2ff;
 /// 纹理缓存张数（当前 + 前后预加载）
 const CACHE_CAP: usize = 5;
 /// 索引条最多显示多少条线（仍会按窗口高度收窄）
@@ -68,6 +67,8 @@ struct Viewer {
     renaming: Option<RenameState>,
     toast: Option<String>,
     title_pending: Option<String>,
+    /// 系统亮/暗外观变化时重绘
+    appearance_sub: Option<Subscription>,
     /// 窗口位置/大小记忆
     bounds_sub: Option<Subscription>,
     last_saved: Option<state::Memory>,
@@ -106,6 +107,7 @@ impl Viewer {
             renaming: None,
             toast: None,
             title_pending: None,
+            appearance_sub: None,
             bounds_sub: None,
             last_saved: None,
             last_windowed: (0.0, 0.0, 1280.0, 800.0),
@@ -116,6 +118,15 @@ impl Viewer {
     }
 
     /// 记住窗口位置/大小：绑定窗口 bounds 变化，节流写入；最大化时记住还原尺寸。
+    fn attach_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.appearance_sub = Some(cx.observe_window_appearance(window, |_this, window, cx| {
+            if std::env::var_os("MIRA_DEBUG").is_some() {
+                eprintln!("appearance={:?}", window.appearance());
+            }
+            cx.notify();
+        }));
+    }
+
     fn attach_bounds_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.record_bounds(window, true);
         self.bounds_sub = Some(
@@ -385,7 +396,8 @@ impl Viewer {
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.title();
-        let input = cx.new(|cx| TextInput::new(name, cx));
+        let color = rgb(Palette::for_window(window.appearance()).text);
+        let input = cx.new(|cx| TextInput::new(name, color.into(), cx));
         window.focus(&input.read(cx).focus_handle());
         self.renaming = Some(RenameState { input, error: None });
         self.toast = None;
@@ -546,7 +558,20 @@ impl Viewer {
             "down" | "right" => self.step(1, cx),
             "delete" => self.delete_current(window, cx),
             "f2" => self.begin_rename(window, cx),
+            "e" if event.keystroke.modifiers.control => self.open_in_explorer(cx),
             _ => {}
+        }
+    }
+
+    /// 在资源管理器里定位当前图片（选中该文件）。
+    fn open_in_explorer(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        let result = std::process::Command::new("explorer")
+            .arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+        if result.is_err() {
+            self.toast = Some("打开文件夹失败".to_owned());
+            cx.notify();
         }
     }
 
@@ -561,6 +586,7 @@ impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_size = window.bounds().size;
         self.viewport = (f32::from(window_size.width), f32::from(window_size.height));
+        let palette = Palette::for_window(window.appearance());
 
         if self.renaming.is_none() {
             window.focus(&self.focus);
@@ -621,7 +647,7 @@ impl Render for Viewer {
                         .w(px(16.))
                         .h(px(2.))
                         .rounded_full()
-                        .bg(rgb(ACCENT))
+                        .bg(rgb(palette.accent))
                         .into_any_element()
                 } else {
                     div()
@@ -629,8 +655,8 @@ impl Render for Viewer {
                         .w(px(9.))
                         .h(px(1.5))
                         .rounded_full()
-                        .bg(gpui::white().opacity(0.62))
-                        .hover(|style| style.bg(gpui::white().opacity(1.0)))
+                        .bg(palette.tick())
+                        .hover(|style| style.bg(palette.tick_hover()))
                         .into_any_element()
                 };
                 lines = lines.child(
@@ -681,23 +707,23 @@ impl Render for Viewer {
                         .w(px(440.))
                         .p(px(10.))
                         .rounded(px(10.))
-                        .bg(rgb(0x1e1e1e))
+                        .bg(rgb(palette.panel))
                         .border_1()
-                        .border_color(rgb(0x3a3a3a))
+                        .border_color(rgb(palette.panel_border))
                         .flex()
                         .flex_col()
                         .gap(px(6.))
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(0x8a8a8a))
+                                .text_color(rgb(palette.muted))
                                 .child("重命名 · Enter 确认 · Esc 取消"),
                         )
                         .child(state.input.clone())
                         .children(state.error.as_ref().map(|error| {
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(0xff6b6b))
+                                .text_color(rgb(palette.error_text))
                                 .child(error.clone())
                         })),
                 )
@@ -717,11 +743,11 @@ impl Render for Viewer {
                         .px(px(12.))
                         .py(px(6.))
                         .rounded(px(8.))
-                        .bg(rgb(0x2a1515))
+                        .bg(rgb(palette.toast_bg))
                         .border_1()
-                        .border_color(rgb(0x5a2a2a))
+                        .border_color(rgb(palette.toast_border))
                         .text_size(px(12.))
-                        .text_color(rgb(0xff8a8a))
+                        .text_color(rgb(palette.toast_text))
                         .child(message),
                 )
                 .into_any_element()
@@ -731,7 +757,7 @@ impl Render for Viewer {
             .id("root")
             .relative()
             .size_full()
-            .bg(rgb(BG))
+            .bg(rgb(palette.bg))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
@@ -758,7 +784,7 @@ impl Render for Viewer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0x8a8a8a))
+                    .text_color(rgb(palette.muted))
                     .child(text)
             }))
             .children(ticks)
@@ -801,7 +827,7 @@ impl Render for Viewer {
                     .bottom(px(8.))
                     .left(px(12.))
                     .text_size(px(12.))
-                    .text_color(rgb(0x6e6e6e))
+                    .text_color(rgb(palette.faint))
                     .child(file_name),
             )
             .children(rename_overlay)
@@ -898,8 +924,9 @@ fn main() {
                 eprintln!("display bounds={:?}", display.bounds());
             }
         }
-        let display_size = displays
-            .first()
+        // 没有记忆时按主屏尺寸决定开窗大小（displays 的顺序不保证主屏在前）。
+        let display_size = cx
+            .primary_display()
             .map(|display| {
                 let bounds = display.bounds();
                 (f32::from(bounds.size.width), f32::from(bounds.size.height))
@@ -913,19 +940,28 @@ fn main() {
 
         let window_size = size(px(width), px(height));
 
-        // 恢复上次的位置/大小；若那块区域已经不在任何屏幕上（拔了副屏等），回到居中。
+        // 恢复上次的位置/大小。只恢复主屏上的记忆：
+        // GPUI 0.2.2 在混合 DPI 的多屏上放置窗口不可靠（会把窗口算到屏幕外），
+        // 与其回到一个错位置，不如回到主屏居中。
+        // 主屏之外的记忆（拔了副屏、或在副屏关的窗口）直接丢弃。
+        let primary = cx.primary_display();
         let memory = state::Memory::load().filter(|memory| {
-            displays.iter().any(|display| {
-                let bounds = display.bounds();
-                let left = f32::from(bounds.origin.x);
-                let top = f32::from(bounds.origin.y);
-                let right = left + f32::from(bounds.size.width);
-                let bottom = top + f32::from(bounds.size.height);
-                let overlap_x = (memory.x + memory.w).min(right) - memory.x.max(left);
-                let overlap_y = (memory.y + memory.h).min(bottom) - memory.y.max(top);
-                overlap_x >= 120.0 && overlap_y >= 120.0
-            })
+            let Some(display) = primary.as_ref() else {
+                return true;
+            };
+            let bounds = display.bounds();
+            let left = f32::from(bounds.origin.x);
+            let top = f32::from(bounds.origin.y);
+            let right = left + f32::from(bounds.size.width);
+            let bottom = top + f32::from(bounds.size.height);
+            let center_x = memory.x + memory.w / 2.0;
+            let center_y = memory.y + memory.h / 2.0;
+            (left..right).contains(&center_x) && (top..bottom).contains(&center_y)
         });
+
+        if std::env::var_os("MIRA_DEBUG").is_some() {
+            eprintln!("memory={memory:?}");
+        }
 
         let window_bounds = match memory {
             Some(memory) => {
@@ -960,8 +996,14 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
+                if std::env::var_os("MIRA_DEBUG").is_some() {
+                    eprintln!("opened bounds={:?} scale={:?}", window.bounds(), window.scale_factor());
+                }
                 let view = cx.new(|cx| Viewer::new(path_for_view.clone(), cx));
-                view.update(cx, |view, cx| view.attach_bounds_memory(window, cx));
+                view.update(cx, |view, cx| {
+                    view.attach_appearance(window, cx);
+                    view.attach_bounds_memory(window, cx);
+                });
                 view
             },
         )
