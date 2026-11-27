@@ -24,14 +24,14 @@
 | 视图 | 适应窗口 ↔ 1:1 ↔ 自由缩放（滚轮，光标为锚点）；拖拽平移；Esc 关闭 |
 | 大图 | 解码后按视口降采样绘制，50MP 不卡，100MP 不崩 |
 | 写操作 | 删除到回收站（Delete，无确认弹窗）；F2 内联重命名（支持中文 IME） |
-| 分发 | 便携单 exe；`--register`/`--unregister` 写 HKCU 文件关联（jpg/jpeg/png/webp/bmp/gif/ico）；安装包与右键菜单待做 |
+| 分发 | 便携单 exe；`--install`/`--uninstall` 免管理员安装到 `%LOCALAPPDATA%\Mira`（开始菜单、右键菜单、卸载项）；`--register`/`--unregister` 单独写 HKCU 文件关联（jpg/jpeg/png/webp/bmp/gif/ico） |
 
 ### P1（v0 后尽快）
 
-- 窗口位置/大小记忆
-- 「打开所在文件夹」
-- 「设为默认打开方式」引导
-- 亮/暗主题跟随系统
+- [x] 窗口位置/大小/最大化记忆（`%LOCALAPPDATA%\Mira\window.txt`，含跨屏有效性校验）
+- [x] 「设为默认打开方式」引导（右键菜单 + `--set-default` 打开系统设置页）
+- [ ] 「打开所在文件夹」
+- [ ] 亮/暗主题跟随系统
 
 ### v1 候选
 
@@ -83,4 +83,4 @@
   - 结果：exe 5.5MB；48MP 首帧 416ms（同步解码口径）；连续缩放 60fps；内存 WS 108MB；无边框与原生边缘缩放验证通过。详见 `spikes/001-gpui-shell/README.md`
 - [x] 拆 `mira-core` / `mira-app`；打开时序改为「窗口先出 + 后台解码」（21 个单测通过）
 - [x] 索引条 + 前后张预加载（实测翻页全部命中缓存）+ Delete 删除 + F2 重命名 + `--register` 文件关联
-- [ ] 写 bench 固化性能线；安装包 / 右键菜单 / 窗口位置记忆（P1）
+- [ ] 写 bench 固化性能线；「打开所在文件夹」、主题跟随系统（P1 剩余）

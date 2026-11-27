@@ -24,14 +24,30 @@ target/release/mira.exe <图片路径>
 
 右侧竖排细线是目录索引：鼠标移入窗口才出现，一条线 = 一张图，当前那张是蓝色，点任意一条可直接跳过去。
 
-## 文件关联
+窗口的位置、大小、最大化状态会被记住（`%LOCALAPPDATA%\Mira\window.txt`），下次打开回到原处；拔掉副屏导致位置失效时自动回落到屏幕居中。
+
+## 安装 / 卸载
+
+不需要管理员权限，全部写在当前用户下：
 
 ```bash
-target/release/mira.exe --register     # 写 HKCU，把 Mira 注册为图片的打开方式
-target/release/mira.exe --unregister   # 撤销
+mira.exe --install      # 复制到 %LOCALAPPDATA%\Mira，加开始菜单快捷方式、右键菜单、文件关联、卸载项
+mira.exe --uninstall    # 全部撤销（「设置 → 应用」里也能卸载）
 ```
 
-不需要管理员权限，只动 `HKCU\Software\Classes`。安装包（含右键菜单、卸载项）尚未做。
+安装后资源管理器里对图片右键会多出「用 Mira 打开」和「用 Mira 设为默认打开方式」；后者会打开 Windows 的默认应用设置页并定位到 Mira（Windows 不允许程序静默抢默认，只能引导）。
+
+安装/卸载本身是 GUI 程序，成功/失败用消息框提示；脚本里加 `--quiet`（或 `MIRA_SILENT=1`）改成只打印。
+
+## 文件关联（单独注册）
+
+```bash
+mira.exe --register     # 写 HKCU，把 Mira 注册为图片的打开方式 + 右键菜单
+mira.exe --unregister   # 撤销
+mira.exe --set-default  # 打开「默认应用」设置页并定位到 Mira
+```
+
+不需要管理员权限，只动 `HKCU\Software\Classes` 和 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall`。
 
 ## 测试
 

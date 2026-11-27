@@ -2,7 +2,13 @@
 //!
 //! 这个 crate 只做「壳」：窗口、事件、纹理上传。所有可测逻辑在 `mira-core`。
 
+// 发布版走 Windows 子系统：双击图片不会闪一个黑色控制台窗口。
+// 需要命令行输出时用 `MIRA_SILENT=1` 并重定向 stdout。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod assoc;
+mod install;
+mod state;
 mod text_input;
 
 use std::collections::HashSet;
@@ -13,9 +19,9 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClickEvent, Context, Corners, Entity,
     ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, ease_out_quint, point,
-    prelude::*, px, rgb, size,
+    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div,
+    ease_out_quint, point, prelude::*, px, rgb, size,
 };
 use image::RgbaImage;
 use mira_core::{decode, fileops, resize, scan, view};
@@ -62,6 +68,11 @@ struct Viewer {
     renaming: Option<RenameState>,
     toast: Option<String>,
     title_pending: Option<String>,
+    /// 窗口位置/大小记忆
+    bounds_sub: Option<Subscription>,
+    last_saved: Option<state::Memory>,
+    last_windowed: (f32, f32, f32, f32),
+    was_maximized: bool,
 }
 
 enum Status {
@@ -95,9 +106,46 @@ impl Viewer {
             renaming: None,
             toast: None,
             title_pending: None,
+            bounds_sub: None,
+            last_saved: None,
+            last_windowed: (0.0, 0.0, 1280.0, 800.0),
+            was_maximized: false,
         };
         viewer.open_path(path, cx);
         viewer
+    }
+
+    /// 记住窗口位置/大小：绑定窗口 bounds 变化，节流写入；最大化时记住还原尺寸。
+    fn attach_bounds_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_bounds(window, true);
+        self.bounds_sub = Some(
+            cx.observe_window_bounds(window, |this, window, _cx| this.record_bounds(window, false)),
+        );
+    }
+
+    fn record_bounds(&mut self, window: &Window, _force: bool) {
+        let bounds = window.bounds();
+        let maximized = window.is_maximized();
+        if !maximized {
+            self.last_windowed = (
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            );
+        }
+        self.was_maximized = maximized;
+        let memory = state::Memory {
+            x: self.last_windowed.0,
+            y: self.last_windowed.1,
+            w: self.last_windowed.2,
+            h: self.last_windowed.3,
+            maximized,
+        };
+        if self.last_saved != Some(memory) {
+            memory.save();
+            self.last_saved = Some(memory);
+        }
     }
 
     /// 打开一张新图（拖放 / 启动），重建同目录列表。
@@ -774,29 +822,68 @@ fn fitted_window_size(info: decode::ImageSize, display: (f32, f32)) -> (f32, f32
 }
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let Some(first) = args.next() else {
-        eprintln!("usage: mira <image> | mira --register | mira --unregister");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let Some(first) = args.first() else {
+        eprintln!("usage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default");
         std::process::exit(2);
     };
     let first = PathBuf::from(first);
 
     if let Some(flag) = first.to_str() {
-        if flag.eq_ignore_ascii_case("--register") || flag.eq_ignore_ascii_case("--unregister") {
-            let exe = std::env::current_exe().expect("current exe");
-            let result = if flag.eq_ignore_ascii_case("--register") {
-                assoc::register(&exe)
-            } else {
-                assoc::unregister()
-            };
-            match result {
-                Ok(()) => println!("{flag} ok"),
-                Err(error) => {
-                    eprintln!("{flag} failed: {error}");
-                    std::process::exit(1);
+        let quiet = args
+            .iter()
+            .any(|arg| arg.to_str() == Some("--quiet") || arg.to_str() == Some("--silent"));
+        match flag.to_ascii_lowercase().as_str() {
+            "--register" | "--unregister" => {
+                let exe = std::env::current_exe().expect("current exe");
+                let result = if flag.eq_ignore_ascii_case("--register") {
+                    assoc::register(&exe)
+                } else {
+                    assoc::unregister()
+                };
+                match result {
+                    Ok(()) => install::notify(&format!("{flag} ok"), false),
+                    Err(error) => {
+                        install::notify(&format!("{flag} 失败：{error}"), true);
+                        std::process::exit(1);
+                    }
                 }
+                return;
             }
-            return;
+            "--install" => {
+                match install::install() {
+                    Ok(message) => install::notify(&message, false),
+                    Err(error) => {
+                        install::notify(&error, true);
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--uninstall" => {
+                if !quiet
+                    && !install::confirm(
+                        "确定卸载 Mira？\n\n会移除开始菜单快捷方式、右键菜单、文件关联和程序文件。",
+                    )
+                {
+                    return;
+                }
+                match install::uninstall() {
+                    Ok(message) => install::notify(&message, false),
+                    Err(error) => {
+                        install::notify(&error, true);
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--set-default" => {
+                if let Err(error) = assoc::set_default() {
+                    install::notify(&format!("打开默认应用设置失败：{error}"), true);
+                }
+                return;
+            }
+            _ => {}
         }
     }
 
@@ -825,7 +912,36 @@ fn main() {
         };
 
         let window_size = size(px(width), px(height));
-        let window_bounds = WindowBounds::Windowed(Bounds::centered(None, window_size, cx));
+
+        // 恢复上次的位置/大小；若那块区域已经不在任何屏幕上（拔了副屏等），回到居中。
+        let memory = state::Memory::load().filter(|memory| {
+            displays.iter().any(|display| {
+                let bounds = display.bounds();
+                let left = f32::from(bounds.origin.x);
+                let top = f32::from(bounds.origin.y);
+                let right = left + f32::from(bounds.size.width);
+                let bottom = top + f32::from(bounds.size.height);
+                let overlap_x = (memory.x + memory.w).min(right) - memory.x.max(left);
+                let overlap_y = (memory.y + memory.h).min(bottom) - memory.y.max(top);
+                overlap_x >= 120.0 && overlap_y >= 120.0
+            })
+        });
+
+        let window_bounds = match memory {
+            Some(memory) => {
+                let bounds = Bounds::new(
+                    point(px(memory.x), px(memory.y)),
+                    size(px(memory.w), px(memory.h)),
+                );
+                if memory.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }
+            }
+            None => WindowBounds::Windowed(Bounds::centered(None, window_size, cx)),
+        };
+
         let title = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -843,7 +959,11 @@ fn main() {
                 window_min_size: Some(size(px(320.), px(240.))),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| Viewer::new(path_for_view, cx)),
+            move |window, cx| {
+                let view = cx.new(|cx| Viewer::new(path_for_view.clone(), cx));
+                view.update(cx, |view, cx| view.attach_bounds_memory(window, cx));
+                view
+            },
         )
         .expect("open window");
 
