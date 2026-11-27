@@ -35,6 +35,144 @@ const CACHE_CAP: usize = 5;
 /// 索引条最多显示多少条线（仍会按窗口高度收窄）
 const MAX_TICKS: usize = 40;
 
+/// 性能验收模式：`--bench` 打首帧耗时，`--bench-fps` 连续重绘 3 秒打帧率。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchKind {
+    FirstFrame,
+    Fps,
+}
+
+struct Bench {
+    kind: BenchKind,
+    start: std::time::Instant,
+}
+
+static BENCH: std::sync::OnceLock<Bench> = std::sync::OnceLock::new();
+static BENCH_FIRST_PAINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BENCH_FPS: std::sync::OnceLock<std::sync::Mutex<FpsState>> = std::sync::OnceLock::new();
+
+// 首帧拆解：进程启动 → GPUI 就绪 / 探测完成 / 解码耗时 / 纹理耗时。
+static BENCH_APP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_WINDOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_DECODE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_TEXTURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bench_enabled() -> bool {
+    BENCH.get().is_some()
+}
+
+fn bench_mark(cell: &std::sync::atomic::AtomicU64) {
+    if let Some(bench) = BENCH.get() {
+        cell.store(bench.start.elapsed().as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn bench_store_ms(cell: &std::sync::atomic::AtomicU64, duration: std::time::Duration) {
+    if bench_enabled() {
+        cell.store(duration.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn bench_store_max_ms(cell: &std::sync::atomic::AtomicU64, duration: std::time::Duration) {
+    if bench_enabled() {
+        let ms = duration.as_millis() as u64;
+        cell.fetch_max(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn bench_load(cell: &std::sync::atomic::AtomicU64) -> u64 {
+    cell.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct FpsState {
+    started: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    intervals: Vec<f64>,
+    done: bool,
+}
+
+impl FpsState {
+    fn new() -> Self {
+        Self {
+            started: None,
+            last: None,
+            intervals: Vec::new(),
+            done: false,
+        }
+    }
+}
+
+/// 在图真正画到屏幕上时记录数据；只在 bench 模式启用。
+fn bench_paint(window: &mut Window) {
+    let Some(bench) = BENCH.get() else {
+        return;
+    };
+
+    match bench.kind {
+        BenchKind::FirstFrame => {
+            if !BENCH_FIRST_PAINT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let elapsed = bench.start.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "MIRA_BENCH first_frame_ms={elapsed:.1} app_ms={} window_ms={} probe_ms={} decode_ms={} texture_ms={}",
+                    bench_load(&BENCH_APP_MS),
+                    bench_load(&BENCH_WINDOW_MS),
+                    bench_load(&BENCH_PROBE_MS),
+                    bench_load(&BENCH_DECODE_MS),
+                    bench_load(&BENCH_TEXTURE_MS),
+                );
+            }
+        }
+        BenchKind::Fps => {
+            let state = BENCH_FPS.get_or_init(|| std::sync::Mutex::new(FpsState::new()));
+            let mut state = state.lock().unwrap();
+            if state.done {
+                return;
+            }
+
+            let now = std::time::Instant::now();
+            let Some(started) = state.started else {
+                state.started = Some(now);
+                state.last = Some(now);
+                drop(state);
+                window.request_animation_frame();
+                return;
+            };
+
+            if let Some(last) = state.last {
+                state.intervals.push((now - last).as_secs_f64() * 1000.0);
+            }
+            state.last = Some(now);
+
+            let elapsed = now.duration_since(started).as_secs_f64();
+            if elapsed < 3.0 {
+                drop(state);
+                window.request_animation_frame();
+                return;
+            }
+
+            state.done = true;
+            let intervals = std::mem::take(&mut state.intervals);
+            drop(state);
+
+            let frames = intervals.len();
+            if frames == 0 {
+                println!("MIRA_BENCH fps=0 frames=0");
+                return;
+            }
+            let mean = intervals.iter().sum::<f64>() / frames as f64;
+            let mut sorted = intervals;
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let p95 = sorted[((frames as f64 * 0.95) as usize).min(frames - 1)];
+            let fps = frames as f64 / elapsed;
+            println!(
+                "MIRA_BENCH fps={fps:.1} frames={frames} mean_ms={mean:.2} p95_ms={p95:.2}"
+            );
+        }
+    }
+}
+
 struct Cached {
     path: PathBuf,
     texture: Arc<RenderImage>,
@@ -45,13 +183,19 @@ struct RenameState {
     error: Option<String>,
 }
 
+/// 启动时提前在独立线程解码，和 GPUI 初始化并行；窗口出来后直接取结果。
+type InitialDecode = std::sync::mpsc::Receiver<mira_core::Result<RgbaImage>>;
+
 struct Viewer {
     list: Vec<PathBuf>,
     index: usize,
     path: PathBuf,
-    info: Option<decode::ImageSize>,
+    initial_decode: Option<InitialDecode>,
+    initial_texture: Option<Arc<RenderImage>>,
+    initial_error: Option<String>,
     /// 解码完成、还没缩成纹理的像素
     pending: Option<RgbaImage>,
+    info: Option<decode::ImageSize>,
     texture: Option<Arc<RenderImage>>,
     image: (f32, f32),
     view: view::View,
@@ -82,8 +226,48 @@ enum Status {
     Error(String),
 }
 
+/// 开窗前视口已知：直接把启动图缩成纹理，窗口创建完即可首帧。
+fn prepare_initial_texture(
+    rx: Option<InitialDecode>,
+    viewport: Option<(u32, u32)>,
+) -> (Option<Arc<RenderImage>>, Option<InitialDecode>, Option<String>) {
+    let Some(rx) = rx else {
+        return (None, None, None);
+    };
+    // 最大化窗口的视口由系统决定，没预缩过的原图留给后面的后台任务。
+    let Some(viewport) = viewport else {
+        return (None, Some(rx), None);
+    };
+    match rx.try_recv() {
+        Ok(Ok(rgba)) => {
+            let started = std::time::Instant::now();
+            let resized = resize::fit_to_viewport(rgba, viewport);
+            bench_store_max_ms(&BENCH_TEXTURE_MS, started.elapsed());
+            match resized {
+                Ok(rgba) => (
+                    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))),
+                    None,
+                    None,
+                ),
+                Err(error) => (None, None, Some(error.to_string())),
+            }
+        }
+        Ok(Err(error)) => (None, None, Some(error.to_string())),
+        Err(std::sync::mpsc::TryRecvError::Empty) => (None, Some(rx), None),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            (None, None, Some("解码线程意外退出".to_owned()))
+        }
+    }
+}
+
 impl Viewer {
-    fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(
+        path: PathBuf,
+        initial_texture: Option<Arc<RenderImage>>,
+        initial_decode: Option<InitialDecode>,
+        initial_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let info = decode::probe(&path).ok();
         let image = info.map(|info| info.as_f32()).unwrap_or((1.0, 1.0));
 
@@ -91,8 +275,11 @@ impl Viewer {
             list: Vec::new(),
             index: 0,
             path: PathBuf::new(),
-            info,
+            initial_decode,
+            initial_texture,
+            initial_error,
             pending: None,
+            info,
             texture: None,
             image,
             view: view::View { scale: 1.0, offset: (0.0, 0.0) },
@@ -201,7 +388,18 @@ impl Viewer {
         } else {
             self.texture = None;
             self.status = Status::Loading;
-            self.decode_current(cx);
+            if let Some(texture) = self.initial_texture.take() {
+                self.cache_insert(self.path.clone(), texture.clone());
+                self.texture = Some(texture);
+                self.status = Status::Ready;
+            } else if let Some(error) = self.initial_error.take() {
+                self.status = Status::Error(error.clone());
+                self.toast = Some(error);
+            } else if let Some(rx) = self.initial_decode.take() {
+                self.await_initial_decode(rx, cx);
+            } else {
+                self.decode_current(cx);
+            }
             if std::env::var_os("MIRA_DEBUG").is_some() {
                 eprintln!("show index={index} cache=miss");
             }
@@ -227,29 +425,59 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let decoded = cx
                 .background_executor()
-                .spawn(async move { decode::decode(&path) })
+                .spawn(async move {
+                    let started = std::time::Instant::now();
+                    let decoded = decode::decode(&path);
+                    bench_store_ms(&BENCH_DECODE_MS, started.elapsed());
+                    decoded
+                })
                 .await;
 
-            this.update(cx, |viewer, cx| {
-                if viewer.generation != generation {
-                    return;
-                }
-                match decoded {
-                    Ok(rgba) => {
-                        viewer.image = (rgba.width() as f32, rgba.height() as f32);
-                        viewer.pending = Some(rgba);
-                        viewer.status = Status::Ready;
-                    }
-                    Err(error) => {
-                        viewer.status = Status::Error(error.to_string());
-                        viewer.toast = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |viewer, cx| viewer.apply_decoded(decoded, generation, cx))
+                .ok();
         })
         .detach();
+    }
+
+    /// 取启动线程的解码结果（和 GPUI 初始化并行，省掉首帧里最大的一段串行时间）。
+    fn await_initial_decode(&mut self, rx: InitialDecode, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    rx.recv().unwrap_or_else(|_| {
+                        Err(mira_core::Error::Decode("解码线程意外退出".to_owned()))
+                    })
+                })
+                .await;
+            this.update(cx, |viewer, cx| viewer.apply_decoded(decoded, generation, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_decoded(
+        &mut self,
+        decoded: mira_core::Result<RgbaImage>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        match decoded {
+            Ok(rgba) => {
+                // 尺寸以 show() 里的 probe 为准：这里拿到的可能是已按视口缩过的纹理。
+                self.pending = Some(rgba);
+                self.status = Status::Ready;
+            }
+            Err(error) => {
+                self.status = Status::Error(error.to_string());
+                self.toast = Some(error.to_string());
+            }
+        }
+        cx.notify();
     }
 
     /// 视口已知后，把原图缩成纹理（后台线程，避免卡 UI）。
@@ -261,10 +489,13 @@ impl Viewer {
             let texture = cx
                 .background_executor()
                 .spawn(async move {
-                    resize::fit_to_viewport(
+                    let started = std::time::Instant::now();
+                    let resized = resize::fit_to_viewport(
                         rgba,
                         (viewport.0.max(1.0) as u32, viewport.1.max(1.0) as u32),
-                    )
+                    );
+                    bench_store_max_ms(&BENCH_TEXTURE_MS, started.elapsed());
+                    resized
                 })
                 .await;
 
@@ -774,6 +1005,7 @@ impl Render for Viewer {
                     move |_bounds, _window, _cx| paint,
                     move |_bounds, state: Option<(Arc<RenderImage>, Bounds<Pixels>)>, window, _cx| {
                         if let Some((image, bounds)) = state {
+                            bench_paint(window);
                             let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
                         }
                     },
@@ -941,7 +1173,29 @@ fn pick_image() -> Option<PathBuf> {
 }
 
 fn main() {
+    let process_start = std::time::Instant::now();
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    // 隐藏的性能验收入口：跑完由 bench 脚本杀进程，不影响普通启动。
+    if let Some(flag) = args.first().and_then(|arg| arg.to_str()) {
+        let kind = match flag {
+            "--bench" => Some(BenchKind::FirstFrame),
+            "--bench-fps" => Some(BenchKind::Fps),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if args.len() < 2 {
+                eprintln!("usage: mira --bench <image> | mira --bench-fps <image>");
+                std::process::exit(2);
+            }
+            args.remove(0);
+            let _ = BENCH.set(Bench {
+                kind,
+                start: process_start,
+            });
+        }
+    }
+
     if args.is_empty() {
         // 从开始菜单启动时没有图片参数：弹系统文件选择框，选完直接打开。
         match pick_image() {
@@ -951,7 +1205,7 @@ fn main() {
     }
     let Some(first) = args.first() else {
         eprintln!(
-            "Mira {} — 极简看图器\nusage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default | mira --version",
+            "Mira {} — 极简看图器\nusage: mira <image> | mira --install | mira --uninstall | mira --register | mira --unregister | mira --set-default | mira --version | mira --bench <image>",
             env!("CARGO_PKG_VERSION")
         );
         std::process::exit(2);
@@ -1022,7 +1276,20 @@ fn main() {
 
     let path = first;
 
+    // 先把解码跑起来，和 GPUI/D3D 初始化并行；窗口不必等解码。
+    let (initial_tx, initial_rx) = std::sync::mpsc::channel();
+    {
+        let decode_path = path.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let decoded = decode::decode(&decode_path);
+            bench_store_ms(&BENCH_DECODE_MS, started.elapsed());
+            let _ = initial_tx.send(decoded);
+        });
+    }
+
     Application::new().run(move |cx: &mut App| {
+        bench_mark(&BENCH_APP_MS);
         cx.bind_keys(text_input::bindings());
 
         let displays = cx.displays();
@@ -1044,6 +1311,7 @@ fn main() {
             Ok(info) => fitted_window_size(info, display_size),
             Err(_) => (1280.0, 800.0),
         };
+        bench_mark(&BENCH_PROBE_MS);
 
         let window_size = size(px(width), px(height));
 
@@ -1052,23 +1320,38 @@ fn main() {
         // 与其回到一个错位置，不如回到主屏居中。
         // 主屏之外的记忆（拔了副屏、或在副屏关的窗口）直接丢弃。
         let primary = cx.primary_display();
-        let memory = state::Memory::load().filter(|memory| {
-            let Some(display) = primary.as_ref() else {
-                return true;
-            };
-            let bounds = display.bounds();
-            let left = f32::from(bounds.origin.x);
-            let top = f32::from(bounds.origin.y);
-            let right = left + f32::from(bounds.size.width);
-            let bottom = top + f32::from(bounds.size.height);
-            let center_x = memory.x + memory.w / 2.0;
-            let center_y = memory.y + memory.h / 2.0;
-            (left..right).contains(&center_x) && (top..bottom).contains(&center_y)
-        });
+        let memory = (BENCH.get().is_none())
+            .then(state::Memory::load)
+            .flatten()
+            .filter(|memory| {
+                let Some(display) = primary.as_ref() else {
+                    return true;
+                };
+                let bounds = display.bounds();
+                let left = f32::from(bounds.origin.x);
+                let top = f32::from(bounds.origin.y);
+                let right = left + f32::from(bounds.size.width);
+                let bottom = top + f32::from(bounds.size.height);
+                let center_x = memory.x + memory.w / 2.0;
+                let center_y = memory.y + memory.h / 2.0;
+                (left..right).contains(&center_x) && (top..bottom).contains(&center_y)
+            });
 
         if std::env::var_os("MIRA_DEBUG").is_some() {
             eprintln!("memory={memory:?}");
         }
+
+        // 开窗时视口就是窗口大小；最大化时实际尺寸由系统决定，先不预缩。
+        let initial_viewport = match &memory {
+            Some(memory) if !memory.maximized => {
+                Some((memory.w.max(1.0) as u32, memory.h.max(1.0) as u32))
+            }
+            Some(_) => None,
+            None => Some((width.max(1.0) as u32, height.max(1.0) as u32)),
+        };
+
+        let (initial_texture, initial_decode, initial_error) =
+            prepare_initial_texture(Some(initial_rx), initial_viewport);
 
         let window_bounds = match memory {
             Some(memory) => {
@@ -1106,7 +1389,16 @@ fn main() {
                 if std::env::var_os("MIRA_DEBUG").is_some() {
                     eprintln!("opened bounds={:?} scale={:?}", window.bounds(), window.scale_factor());
                 }
-                let view = cx.new(|cx| Viewer::new(path_for_view.clone(), cx));
+                let view = cx.new(move |cx| {
+                    Viewer::new(
+                        path_for_view.clone(),
+                        initial_texture,
+                        initial_decode,
+                        initial_error,
+                        cx,
+                    )
+                });
+                bench_mark(&BENCH_WINDOW_MS);
                 view.update(cx, |view, cx| {
                     view.attach_appearance(window, cx);
                     view.attach_bounds_memory(window, cx);

@@ -71,6 +71,17 @@ mira.exe --set-default  # 打开「默认应用」设置页并定位到 Mira
 cargo test -p mira-core
 ```
 
+## 性能验收
+
+```powershell
+./packaging/bench.ps1            # 构建 release，跑全部性能线
+./packaging/bench.ps1 -SkipBuild # 用现有 target/release/mira.exe
+```
+
+脚本会生成 20MP / 50MP 合成测试图（`target/bench/`，不入库），每张图单独放一个目录以免触发前后张预加载；先预热一次丢弃，每次运行间隔 0.8s，首帧和内存各跑 3 次取中位数，再跑 3 秒连续重绘测 fps。验收线：20MP 首帧 < 300ms、50MP < 1s、窗口上屏即有图、缩放/平移 ≥ 59fps（帧时间 p95 < 20ms）、常驻内存 < 120MB、exe < 10MB。任一不达标脚本以退出码 1 结束。
+
+`--bench` / `--bench-fps` 是 exe 的隐藏模式，正常使用不受影响；输出形如 `MIRA_BENCH first_frame_ms=... window_ms=... decode_ms=...`。
+
 ## 文档
 
 - `docs/REQUIREMENTS.md` — 需求 v1.0（已定稿）
