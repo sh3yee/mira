@@ -551,10 +551,11 @@ impl Render for Viewer {
         let file_name = self.title();
 
         // 右侧索引条：鼠标进入窗口才出现（隐藏时不占点击区域）。
+        // 样式参考 Hermes：只有一列短细线，没有底槽、没有阴影、没有胶囊。
         let window_hovered = window.is_window_hovered();
         let ticks = if self.list.len() > 1 && window_hovered {
             let total = self.list.len();
-            let max_lines = (((self.viewport.1 - 140.0) / 18.0) as usize).clamp(5, MAX_TICKS);
+            let max_lines = (((self.viewport.1 - 120.0) / 15.0) as usize).clamp(5, MAX_TICKS);
             let start = if total <= max_lines {
                 0
             } else {
@@ -564,12 +565,12 @@ impl Render for Viewer {
             };
             let end = (start + max_lines).min(total);
 
-            let mut lines = div().flex().flex_col().items_end().gap(px(6.));
+            let mut lines = div().flex().flex_col().items_end().gap(px(5.5));
             for slot in start..end {
                 let selected = slot == self.index;
                 let bar = if selected {
                     div()
-                        .w(px(36.))
+                        .w(px(16.))
                         .h(px(2.))
                         .rounded_full()
                         .bg(rgb(ACCENT))
@@ -577,17 +578,17 @@ impl Render for Viewer {
                 } else {
                     div()
                         .id(("tick-bar", slot))
-                        .w(px(28.))
-                        .h(px(1.25))
+                        .w(px(9.))
+                        .h(px(1.5))
                         .rounded_full()
-                        .bg(gpui::white().opacity(0.55))
-                        .hover(|style| style.bg(gpui::white().opacity(0.95)))
+                        .bg(gpui::white().opacity(0.62))
+                        .hover(|style| style.bg(gpui::white().opacity(1.0)))
                         .into_any_element()
                 };
                 lines = lines.child(
                     div()
                         .id(("tick", slot))
-                        .h(px(10.))
+                        .h(px(9.))
                         .flex()
                         .items_center()
                         .justify_end()
@@ -598,25 +599,13 @@ impl Render for Viewer {
 
             let rail = div()
                 .absolute()
-                .right(px(10.))
+                .right(px(7.))
                 .top(px(0.))
                 .bottom(px(0.))
                 .flex()
                 .items_center()
                 .justify_end()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .px(px(7.))
-                        .py(px(9.))
-                        .rounded(px(18.))
-                        .bg(gpui::black().opacity(0.5))
-                        .border_1()
-                        .border_color(gpui::white().opacity(0.07))
-                        .child(lines),
-                );
+                .child(lines);
 
             Some(
                 rail.with_animation(
