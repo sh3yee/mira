@@ -1,0 +1,21 @@
+[package]
+name = "mira-core"
+description = "Mira 的纯逻辑核心：扫描、解码、重采样、视图数学、文件操作。禁止依赖任何 GUI crate。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fast_image_resize = "6.2"
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
+kamadak-exif = "0.6"
+thiserror = "2"
+trash = "5"

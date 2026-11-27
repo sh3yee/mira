@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/mira-core", "crates/mira-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+mira-core = { path = "crates/mira-core" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3

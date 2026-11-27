@@ -1,0 +1,18 @@
+[package]
+name = "mira-app"
+description = "Mira 的 GPUI 壳：无边框窗口、事件、纹理上传。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mira"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.2.2"
+image = "0.25"
+mira-core.workspace = true
+unicode-segmentation = "1"
+windows-registry = "0.5"
