@@ -3263,6 +3263,7 @@ dependencies = [
  "image",
  "mira-core",
  "mslnk",
+ "raw-window-handle",
  "rfd",
  "unicode-segmentation",
  "windows-registry 0.5.3",

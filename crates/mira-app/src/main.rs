@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assoc;
+mod chrome;
 mod install;
 mod state;
 mod text_input;
@@ -18,11 +19,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Application, Bounds, ClickEvent, Context, Corners, Entity,
-    ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Animation, AnimationExt, App, Application, Bounds, ClickEvent, Context, Corners, CursorStyle,
+    Entity, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div,
-    ease_out_quint, point, prelude::*, px, rgb, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, ease_out_quint, point,
+    prelude::*, px, rgb, size,
 };
 use image::RgbaImage;
 use mira_core::{decode, fileops, resize, scan, view};
@@ -708,8 +709,43 @@ impl Viewer {
         cx.notify();
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.drag_last = Some((f32::from(event.position.x), f32::from(event.position.y)));
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        let width = self.viewport.0;
+        let height = self.viewport.1;
+        if std::env::var_os("MIRA_DEBUG").is_some() {
+            eprintln!("mousedown x={x:.1} y={y:.1} click={} viewport={width:.0}x{height:.0}", event.click_count);
+        }
+
+        // 关闭按钮自己处理点击，别被窗口拖动抢走。
+        if x > width - 44.0 && y < 44.0 {
+            self.drag_last = None;
+            return;
+        }
+
+        // 四边/四角优先，其次是顶栏拖动。
+        if let Some(edge) = chrome::edge_at(x, y, width, height) {
+            self.drag_last = None;
+            chrome::begin_resize(window, edge);
+            return;
+        }
+        if y < chrome::TITLEBAR_H {
+            self.drag_last = None;
+            if event.click_count == 2 {
+                chrome::toggle_maximize(window);
+            } else if event.click_count == 1 {
+                chrome::begin_drag(window);
+            }
+            return;
+        }
+
+        self.drag_last = Some((x, y));
         self.toast = None;
         cx.notify();
     }
@@ -733,8 +769,15 @@ impl Viewer {
         if event.click_count() != 2 || self.image.0 <= 0.0 {
             return;
         }
+        let x = f32::from(event.position().x);
+        let y = f32::from(event.position().y);
+        // 顶栏和缩放区是窗口交互区，不触发图片的双击缩放。
+        if y < chrome::TITLEBAR_H || chrome::edge_at(x, y, self.viewport.0, self.viewport.1).is_some()
+        {
+            return;
+        }
         if self.fit {
-            let cursor = (f32::from(event.position().x), f32::from(event.position().y));
+            let cursor = (x, y);
             self.view = view::zoom_at(self.image, self.viewport, self.view, cursor, 1.0);
             self.fit = false;
         } else {
@@ -813,6 +856,10 @@ impl Viewer {
         if let Some(path) = paths.paths().iter().find(|path| scan::is_supported(path)) {
             self.open_path(path.clone(), cx);
         }
+    }
+
+    fn resize_zone(&self, id: &'static str, cursor: CursorStyle) -> gpui::Stateful<gpui::Div> {
+        div().id(id).absolute().cursor(cursor)
     }
 }
 
@@ -1023,7 +1070,7 @@ impl Render for Viewer {
                     .child(text)
             }))
             .children(ticks)
-            // 顶部拖动条：交给系统 HTCAPTION
+            // 顶部拖动区：Win32 原生 HTCAPTION，自带吸附与双击最大化
             .child(
                 div()
                     .id("titlebar-drag")
@@ -1031,8 +1078,99 @@ impl Render for Viewer {
                     .top(px(0.))
                     .left(px(0.))
                     .right(px(0.))
-                    .h(px(36.))
-                    .window_control_area(WindowControlArea::Drag),
+                    .h(px(chrome::TITLEBAR_H))
+                    .cursor(CursorStyle::OpenHand)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(14.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .h(px(2.))
+                                    .rounded_full()
+                                    .bg(rgb(palette.faint))
+                                    .opacity(0.28)
+                                    .hover(|style| style.opacity(0.55)),
+                            ),
+                    ),
+            )
+            // 八向缩放：透明命中区 + 原生 WM_NCLBUTTONDOWN，比系统的几像素边框好抓
+            .child(
+                self.resize_zone("rz-top", CursorStyle::ResizeUpDown)
+                    .top(px(0.))
+                    .left(px(chrome::EDGE))
+                    .right(px(chrome::EDGE))
+                    .h(px(chrome::EDGE)),
+            )
+            .child(
+                self.resize_zone("rz-bottom", CursorStyle::ResizeUpDown)
+                    .bottom(px(0.))
+                    .left(px(chrome::EDGE))
+                    .right(px(chrome::EDGE))
+                    .h(px(chrome::EDGE)),
+            )
+            .child(
+                self.resize_zone("rz-left", CursorStyle::ResizeLeftRight)
+                    .left(px(0.))
+                    .top(px(chrome::EDGE))
+                    .bottom(px(chrome::EDGE))
+                    .w(px(chrome::EDGE)),
+            )
+            .child(
+                self.resize_zone("rz-right", CursorStyle::ResizeLeftRight)
+                    .right(px(0.))
+                    .top(px(chrome::EDGE))
+                    .bottom(px(chrome::EDGE))
+                    .w(px(chrome::EDGE)),
+            )
+            .child(
+                self.resize_zone("rz-top-left", CursorStyle::ResizeUpLeftDownRight)
+                    .top(px(0.))
+                    .left(px(0.))
+                    .size(px(chrome::CORNER)),
+            )
+            .child(
+                self.resize_zone("rz-top-right", CursorStyle::ResizeUpRightDownLeft)
+                    .top(px(0.))
+                    .right(px(0.))
+                    .size(px(chrome::CORNER)),
+            )
+            .child(
+                self.resize_zone("rz-bottom-left", CursorStyle::ResizeUpRightDownLeft)
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .size(px(chrome::CORNER)),
+            )
+            .child(
+                self.resize_zone("rz-bottom-right", CursorStyle::ResizeUpLeftDownRight)
+                    .bottom(px(0.))
+                    .right(px(0.))
+                    .size(px(chrome::CORNER))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(3.))
+                            .bottom(px(3.))
+                            .w(px(1.))
+                            .h(px(10.))
+                            .bg(rgb(palette.faint))
+                            .opacity(0.35),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(3.))
+                            .bottom(px(3.))
+                            .w(px(10.))
+                            .h(px(1.))
+                            .bg(rgb(palette.faint))
+                            .opacity(0.35),
+                    ),
             )
             // 关闭按钮：悬停浮现
             .child(
@@ -1048,6 +1186,7 @@ impl Render for Viewer {
                     .rounded_full()
                     .bg(gpui::black().opacity(0.45))
                     .text_color(gpui::white())
+                    .cursor(CursorStyle::PointingHand)
                     .opacity(0.35)
                     .hover(|style| style.opacity(1.0).bg(gpui::black().opacity(0.75)))
                     .child("×")
