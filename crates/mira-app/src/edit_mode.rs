@@ -1128,8 +1128,13 @@ impl Viewer {
 
         let image = editor.dimensions();
         let view = editor.view;
+        // `window.paint_image` 使用窗口坐标；画布层本身从 (RAIL_W, BAR_H) 开始，
+        // 直接把 view.offset 当成窗口坐标会把图往左上画进左轨并被裁掉。
         let bounds = gpui::Bounds {
-            origin: point(px(view.offset.0), px(view.offset.1)),
+            origin: point(
+                px(RAIL_W + view.offset.0),
+                px(BAR_H + view.offset.1),
+            ),
             size: size(px(image.0 * view.scale), px(image.1 * view.scale)),
         };
         let paint: Option<(Arc<RenderImage>, gpui::Bounds<Pixels>)> =
@@ -1251,7 +1256,11 @@ impl Viewer {
                 } else {
                     rgb(palette.faint)
                 })
-                .opacity(if ready || is_active { 1.0 } else { 0.42 })
+                .opacity(if ready || is_active || !palette.dark {
+                    1.0
+                } else {
+                    0.42
+                })
                 .cursor(if ready {
                     CursorStyle::PointingHand
                 } else {
@@ -1348,6 +1357,16 @@ impl Viewer {
                 }
                 cx.notify();
             }));
+        let apply_bg = if can_apply {
+            Hsla::from(rgb(palette.accent))
+        } else {
+            tint(palette.panel_border, 0.55)
+        };
+        let apply_text = if can_apply {
+            gpui::white()
+        } else {
+            Hsla::from(rgb(palette.faint))
+        };
         let apply = div()
             .id("edit-crop-apply")
             .flex_1()
@@ -1356,15 +1375,14 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded(px(5.))
-            .bg(rgb(palette.accent))
+            .bg(apply_bg)
             .text_size(px(11.))
-            .text_color(gpui::white())
+            .text_color(apply_text)
             .cursor(if can_apply {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::Arrow
             })
-            .opacity(if can_apply { 1.0 } else { 0.35 })
             .child("应用裁剪")
             .on_click(cx.listener(|this, _, _, cx| this.apply_crop(cx)));
         actions = actions.child(reset).child(apply);
@@ -1491,11 +1509,18 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(gpui::black().opacity(0.45))
-            .text_color(gpui::white())
+            .bg(palette.close_face())
+            .border_1()
+            .border_color(palette.close_ring())
+            .text_color(palette.close_ink())
             .text_size(px(13.))
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.opacity(1.0).bg(gpui::black().opacity(0.75)))
+            .opacity(if palette.dark { 0.35 } else { 0.7 })
+            .hover(move |style| {
+                style
+                    .opacity(1.0)
+                    .bg(palette.close_face_hover())
+            })
             .child("×")
             .on_click(cx.listener(|this, _, window, cx| this.close_requested(window, cx)));
 

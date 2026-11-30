@@ -3,7 +3,7 @@
 //! 看图器的画面主体是照片本身，外围的窗口底色、文件名、索引线、重命名面板
 //! 都要跟着系统走，否则亮色系统下会突然出现一块深色板。
 
-use gpui::{Hsla, WindowAppearance, black, white};
+use gpui::{Hsla, WindowAppearance, black, rgb, white};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -45,15 +45,15 @@ pub const DARK: Palette = Palette {
 pub const LIGHT: Palette = Palette {
     bg: 0xF4F4F6,
     text: 0x1C1C1E,
-    muted: 0x6B6B70,
-    faint: 0x8A8A8E,
+    muted: 0x5A5A5F,
+    faint: 0x6E6E73,
     accent: 0x2F6FE0,
     panel: 0xFFFFFF,
-    panel_border: 0xD9D9DE,
-    error_text: 0xC93B3B,
+    panel_border: 0xD2D2D8,
+    error_text: 0xB52B2B,
     toast_bg: 0xFDECEC,
     toast_border: 0xF0B8B8,
-    toast_text: 0xB03030,
+    toast_text: 0xA32828,
     dark: false,
 };
 
@@ -85,6 +85,39 @@ impl Palette {
             white()
         } else {
             black().opacity(0.85)
+        }
+    }
+
+    /// 悬浮关闭按钮：深色是黑底白叉，浅色是白底深叉 + 细描边。
+    pub fn close_face(&self) -> Hsla {
+        if self.dark {
+            black().opacity(0.45)
+        } else {
+            white().opacity(0.92)
+        }
+    }
+
+    pub fn close_face_hover(&self) -> Hsla {
+        if self.dark {
+            black().opacity(0.75)
+        } else {
+            white()
+        }
+    }
+
+    pub fn close_ink(&self) -> Hsla {
+        if self.dark {
+            white()
+        } else {
+            Hsla::from(rgb(self.text))
+        }
+    }
+
+    pub fn close_ring(&self) -> Hsla {
+        if self.dark {
+            black().opacity(0.0)
+        } else {
+            Hsla::from(rgb(self.panel_border))
         }
     }
 }

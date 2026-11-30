@@ -1255,7 +1255,7 @@ impl Render for Viewer {
                                     .pl(px(10.))
                                     .pr(px(34.))
                                     .text_size(px(11.))
-                                    .text_color(rgb(palette.faint))
+                                    .text_color(rgb(palette.muted))
                                     .child(file_name.clone()),
                             )
                             .children(self.titlebar_hovered.then(|| {
@@ -1370,12 +1370,24 @@ impl Render for Viewer {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(gpui::black().opacity(0.45))
-                    .text_color(gpui::white())
+                    .bg(palette.close_face())
+                    .border_1()
+                    .border_color(palette.close_ring())
+                    .text_color(palette.close_ink())
                     .text_size(px(13.))
                     .cursor(CursorStyle::PointingHand)
-                    .opacity(if self.titlebar_hovered { 0.9 } else { 0.35 })
-                    .hover(|style| style.opacity(1.0).bg(gpui::black().opacity(0.75)))
+                    .opacity(if self.titlebar_hovered {
+                        0.95
+                    } else if palette.dark {
+                        0.35
+                    } else {
+                        0.62
+                    })
+                    .hover(move |style| {
+                        style
+                            .opacity(1.0)
+                            .bg(palette.close_face_hover())
+                    })
                     .child("×")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_requested(window, cx);
@@ -1387,7 +1399,7 @@ impl Render for Viewer {
                     .bottom(px(8.))
                     .left(px(12.))
                     .text_size(px(12.))
-                    .text_color(rgb(palette.faint))
+                    .text_color(rgb(palette.muted))
                     .opacity(if self.titlebar_hovered { 0.0 } else { 1.0 })
                     .child(file_name),
             )
