@@ -211,7 +211,7 @@ struct Viewer {
     preloading: HashSet<PathBuf>,
     renaming: Option<RenameState>,
     toast: Option<String>,
-    /// 鼠标是否停在顶部，用来淡入标题条
+    /// 鼠标是否停在顶部，用来放大拖动提示
     titlebar_hovered: bool,
     /// 鼠标靠近哪条边，用来显示窗口边界提示
     edge_hint: Option<chrome::Edge>,
@@ -1135,8 +1135,8 @@ impl Render for Viewer {
                     .bg(rgb(palette.faint))
                     .opacity(edge_opacity),
             )
-            // 顶部悬停标题条：平时完全隐藏，鼠标进入顶部 40px 才淡入。
-            // 条本身可拖动；保留左下角文件名和右上角关闭按钮，不压缩图片布局。
+            // 顶部拖动提示：不画整条 header，只在鼠标进入顶部时把中间的小横线
+            // 稍微加宽、加深，离开后恢复成一条很淡的短线。
             .child(
                 div()
                     .id("titlebar-hover")
@@ -1155,48 +1155,18 @@ impl Render for Viewer {
                     .child(
                         div()
                             .absolute()
-                            .top(px(0.))
-                            .left(px(0.))
-                            .right(px(0.))
-                            .h(px(chrome::TITLEBAR_H))
-                            .bg(rgb(palette.panel))
-                            .opacity(if self.titlebar_hovered { 0.94 } else { 0.0 })
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.))
-                                    .left(px(0.))
-                                    .right(px(0.))
-                                    .h(px(1.))
-                                    .bg(rgb(palette.panel_border)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(16.))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.muted))
-                                    .child("Mira"),
-                            ),
-                    )
-                    .child(
-                        // 未悬停时的唯一提示：顶部中央一条很短很淡的横线
-                        div()
-                            .absolute()
-                            .top(px(14.))
+                            .top(px(10.))
                             .left(px(0.))
                             .right(px(0.))
                             .flex()
                             .justify_center()
-                            .opacity(if self.titlebar_hovered { 0.0 } else { 1.0 })
                             .child(
                                 div()
-                                    .w(px(34.))
-                                    .h(px(2.))
+                                    .w(px(if self.titlebar_hovered { 56. } else { 34. }))
+                                    .h(px(if self.titlebar_hovered { 4. } else { 2. }))
                                     .rounded_full()
                                     .bg(rgb(palette.faint))
-                                    .opacity(0.28),
+                                    .opacity(if self.titlebar_hovered { 0.55 } else { 0.28 }),
                             ),
                     ),
             )
