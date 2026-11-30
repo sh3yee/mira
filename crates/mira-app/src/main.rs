@@ -211,7 +211,7 @@ struct Viewer {
     preloading: HashSet<PathBuf>,
     renaming: Option<RenameState>,
     toast: Option<String>,
-    /// 鼠标是否停在顶部，用来放大拖动提示
+    /// 鼠标是否停在顶部，用来显示标题条
     titlebar_hovered: bool,
     /// 鼠标靠近哪条边，用来显示窗口边界提示
     edge_hint: Option<chrome::Edge>,
@@ -730,7 +730,7 @@ impl Viewer {
         }
 
         // 关闭按钮自己处理点击，别被窗口拖动抢走。
-        if x > width - 44.0 && y < 44.0 {
+        if x > width - 30.0 && y < chrome::TITLEBAR_H + 2.0 {
             self.drag_last = None;
             return;
         }
@@ -759,8 +759,10 @@ impl Viewer {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let now = (f32::from(event.position.x), f32::from(event.position.y));
         let edge = chrome::edge_at(now.0, now.1, self.viewport.0, self.viewport.1);
-        if self.edge_hint != edge {
+        let titlebar = now.1 < chrome::TITLEBAR_H;
+        if self.edge_hint != edge || self.titlebar_hovered != titlebar {
             self.edge_hint = edge;
+            self.titlebar_hovered = titlebar;
             cx.notify();
         }
 
@@ -1135,8 +1137,8 @@ impl Render for Viewer {
                     .bg(rgb(palette.faint))
                     .opacity(edge_opacity),
             )
-            // 顶部拖动提示：不画整条 header，只在鼠标进入顶部时把中间的小横线
-            // 稍微加宽、加深，离开后恢复成一条很淡的短线。
+            // 顶部悬停标题条：平时完全隐藏；鼠标进入顶部 24px 才出现。
+            // 只放文件名，不放应用名；整条可拖动，关闭按钮仍在右上角。
             .child(
                 div()
                     .id("titlebar-hover")
@@ -1146,27 +1148,33 @@ impl Render for Viewer {
                     .right(px(0.))
                     .h(px(chrome::TITLEBAR_H))
                     .cursor(CursorStyle::OpenHand)
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.titlebar_hovered != *hovered {
-                            this.titlebar_hovered = *hovered;
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
                             .absolute()
-                            .top(px(10.))
+                            .top(px(0.))
                             .left(px(0.))
                             .right(px(0.))
+                            .h(px(chrome::TITLEBAR_H))
+                            .bg(rgb(palette.panel))
+                            .opacity(if self.titlebar_hovered { 0.94 } else { 0.0 })
                             .flex()
-                            .justify_center()
+                            .items_center()
                             .child(
                                 div()
-                                    .w(px(if self.titlebar_hovered { 56. } else { 34. }))
-                                    .h(px(if self.titlebar_hovered { 4. } else { 2. }))
-                                    .rounded_full()
-                                    .bg(rgb(palette.faint))
-                                    .opacity(if self.titlebar_hovered { 0.55 } else { 0.28 }),
+                                    .absolute()
+                                    .bottom(px(0.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .h(px(1.))
+                                    .bg(rgb(palette.panel_border)),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(10.))
+                                    .pr(px(34.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(palette.faint))
+                                    .child(file_name.clone()),
                             ),
                     ),
             )
@@ -1243,22 +1251,23 @@ impl Render for Viewer {
                             .opacity(0.35),
                     ),
             )
-            // 关闭按钮：悬停浮现
+            // 关闭按钮：始终在右上角，悬停加深
             .child(
                 div()
                     .id("close")
                     .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
-                    .size(px(28.))
+                    .top(px(2.))
+                    .right(px(3.))
+                    .size(px(20.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded_full()
                     .bg(gpui::black().opacity(0.45))
                     .text_color(gpui::white())
+                    .text_size(px(13.))
                     .cursor(CursorStyle::PointingHand)
-                    .opacity(0.35)
+                    .opacity(if self.titlebar_hovered { 0.9 } else { 0.35 })
                     .hover(|style| style.opacity(1.0).bg(gpui::black().opacity(0.75)))
                     .child("×")
                     .on_click(|_, window, cx| {
@@ -1273,6 +1282,7 @@ impl Render for Viewer {
                     .left(px(12.))
                     .text_size(px(12.))
                     .text_color(rgb(palette.faint))
+                    .opacity(if self.titlebar_hovered { 0.0 } else { 1.0 })
                     .child(file_name),
             )
             .children(rename_overlay)
