@@ -211,6 +211,10 @@ struct Viewer {
     preloading: HashSet<PathBuf>,
     renaming: Option<RenameState>,
     toast: Option<String>,
+    /// 鼠标是否停在顶部，用来淡入标题条
+    titlebar_hovered: bool,
+    /// 鼠标靠近哪条边，用来显示窗口边界提示
+    edge_hint: Option<chrome::Edge>,
     title_pending: Option<String>,
     /// 系统亮/暗外观变化时重绘
     appearance_sub: Option<Subscription>,
@@ -294,6 +298,8 @@ impl Viewer {
             preloading: HashSet::new(),
             renaming: None,
             toast: None,
+            titlebar_hovered: false,
+            edge_hint: None,
             title_pending: None,
             appearance_sub: None,
             bounds_sub: None,
@@ -751,10 +757,16 @@ impl Viewer {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let now = (f32::from(event.position.x), f32::from(event.position.y));
+        let edge = chrome::edge_at(now.0, now.1, self.viewport.0, self.viewport.1);
+        if self.edge_hint != edge {
+            self.edge_hint = edge;
+            cx.notify();
+        }
+
         let Some(last) = self.drag_last else {
             return;
         };
-        let now = (f32::from(event.position.x), f32::from(event.position.y));
         self.view = view::pan(self.image, self.viewport, self.view, (now.0 - last.0, now.1 - last.1));
         self.drag_last = Some(now);
         self.fit = false;
@@ -868,6 +880,7 @@ impl Render for Viewer {
         let window_size = window.bounds().size;
         self.viewport = (f32::from(window_size.width), f32::from(window_size.height));
         let palette = Palette::for_window(window.appearance());
+        let edge_opacity = if self.edge_hint.is_some() { 0.55 } else { 0.0 };
 
         if self.renaming.is_none() {
             window.focus(&self.focus);
@@ -1040,6 +1053,16 @@ impl Render for Viewer {
             .size_full()
             .bg(rgb(palette.bg))
             .track_focus(&self.focus)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    let changed = this.titlebar_hovered || this.edge_hint.is_some();
+                    this.titlebar_hovered = false;
+                    this.edge_hint = None;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1070,17 +1093,95 @@ impl Render for Viewer {
                     .child(text)
             }))
             .children(ticks)
-            // 顶部拖动区：Win32 原生 HTCAPTION，自带吸附与双击最大化
+            // 窗口边界提示：鼠标靠近四边/四角时浮出一圈 1px 内描边。
+            // 只在靠近时出现，平时保持纯图。
             .child(
                 div()
-                    .id("titlebar-drag")
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(1.))
+                    .bg(rgb(palette.faint))
+                    .opacity(edge_opacity),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(1.))
+                    .bg(rgb(palette.faint))
+                    .opacity(edge_opacity),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(1.))
+                    .bg(rgb(palette.faint))
+                    .opacity(edge_opacity),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .right(px(0.))
+                    .w(px(1.))
+                    .bg(rgb(palette.faint))
+                    .opacity(edge_opacity),
+            )
+            // 顶部悬停标题条：平时完全隐藏，鼠标进入顶部 40px 才淡入。
+            // 条本身可拖动；保留左下角文件名和右上角关闭按钮，不压缩图片布局。
+            .child(
+                div()
+                    .id("titlebar-hover")
                     .absolute()
                     .top(px(0.))
                     .left(px(0.))
                     .right(px(0.))
                     .h(px(chrome::TITLEBAR_H))
                     .cursor(CursorStyle::OpenHand)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.titlebar_hovered != *hovered {
+                            this.titlebar_hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
                     .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .h(px(chrome::TITLEBAR_H))
+                            .bg(rgb(palette.panel))
+                            .opacity(if self.titlebar_hovered { 0.94 } else { 0.0 })
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(0.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .h(px(1.))
+                                    .bg(rgb(palette.panel_border)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(16.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .child("Mira"),
+                            ),
+                    )
+                    .child(
+                        // 未悬停时的唯一提示：顶部中央一条很短很淡的横线
                         div()
                             .absolute()
                             .top(px(14.))
@@ -1088,14 +1189,14 @@ impl Render for Viewer {
                             .right(px(0.))
                             .flex()
                             .justify_center()
+                            .opacity(if self.titlebar_hovered { 0.0 } else { 1.0 })
                             .child(
                                 div()
                                     .w(px(34.))
                                     .h(px(2.))
                                     .rounded_full()
                                     .bg(rgb(palette.faint))
-                                    .opacity(0.28)
-                                    .hover(|style| style.opacity(0.55)),
+                                    .opacity(0.28),
                             ),
                     ),
             )
