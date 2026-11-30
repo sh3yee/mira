@@ -4,6 +4,7 @@
 //! 所有窗口/渲染相关的代码都在 `mira-app`。
 
 pub mod decode;
+pub mod edit;
 pub mod error;
 pub mod fileops;
 pub mod resize;

@@ -1,0 +1,261 @@
+//! 编辑文档：源图 + 操作栈 + 撤销/重做。
+//!
+//! E0 只实现裁剪，但文档结构按后续旋转/标注/调色扩展：所有操作都是
+//! `EditOp`，撤销时从源图重放，避免为每一步克隆整张图。
+
+pub mod export;
+
+use image::{RgbaImage, imageops};
+
+use crate::{Error, Result};
+
+/// 裁剪区域，单位是源图像素。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CropRect {
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// 把浮点选区裁到图像内，并至少保留 1×1。
+    pub fn from_f32(x: f32, y: f32, width: f32, height: f32, image: (u32, u32)) -> Option<Self> {
+        if image.0 == 0 || image.1 == 0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let left = x.round().clamp(0.0, image.0 as f32) as u32;
+        let top = y.round().clamp(0.0, image.1 as f32) as u32;
+        let requested_width = width.round().max(1.0) as u32;
+        let requested_height = height.round().max(1.0) as u32;
+        let right = left.saturating_add(requested_width).min(image.0);
+        let bottom = top.saturating_add(requested_height).min(image.1);
+        Self::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+    }
+
+    fn right(self) -> u32 {
+        self.x + self.width
+    }
+
+    fn bottom(self) -> u32 {
+        self.y + self.height
+    }
+
+    fn fits(self, image: (u32, u32)) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.x < image.0
+            && self.y < image.1
+            && self.right() <= image.0
+            && self.bottom() <= image.1
+    }
+}
+
+/// 一次可撤销的编辑操作。坐标相对于执行该操作时的图像。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EditOp {
+    Crop(CropRect),
+}
+
+impl EditOp {
+    fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
+        match self {
+            EditOp::Crop(rect) => {
+                if !rect.fits((image.width(), image.height())) {
+                    return Err(Error::Edit(format!(
+                        "裁剪区域超出图像：{}×{} @ {},{}（图像 {}×{}）",
+                        rect.width,
+                        rect.height,
+                        rect.x,
+                        rect.y,
+                        image.width(),
+                        image.height()
+                    )));
+                }
+                Ok(imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height).to_image())
+            }
+        }
+    }
+}
+
+/// 编辑会话。源图始终保留，`working` 是当前预览/导出结果。
+pub struct EditDoc {
+    source: RgbaImage,
+    working: RgbaImage,
+    ops: Vec<EditOp>,
+    redo: Vec<EditOp>,
+    saved_ops: Vec<EditOp>,
+}
+
+impl EditDoc {
+    pub fn new(source: RgbaImage) -> Self {
+        Self {
+            working: source.clone(),
+            source,
+            ops: Vec::new(),
+            redo: Vec::new(),
+            saved_ops: Vec::new(),
+        }
+    }
+
+    pub fn working(&self) -> &RgbaImage {
+        &self.working
+    }
+
+    pub fn width(&self) -> u32 {
+        self.working.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.working.height()
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.ops != self.saved_ops
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.ops.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn op_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn apply(&mut self, op: EditOp) -> Result<()> {
+        let next = op.apply(&self.working)?;
+        self.working = next;
+        self.ops.push(op);
+        self.redo.clear();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        let Some(op) = self.ops.pop() else {
+            return Ok(());
+        };
+        self.redo.push(op);
+        self.rebuild()
+    }
+
+    pub fn redo(&mut self) -> Result<()> {
+        let Some(op) = self.redo.pop() else {
+            return Ok(());
+        };
+        let next = op.apply(&self.working)?;
+        self.working = next;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// 保存成功后调用：此后只有新的操作才会重新变成“已修改”。
+    pub fn mark_saved(&mut self) {
+        self.saved_ops = self.ops.clone();
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        let mut image = self.source.clone();
+        for op in &self.ops {
+            image = op.apply(&image)?;
+        }
+        self.working = image;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+
+    fn sample(width: u32, height: u32) -> RgbaImage {
+        let mut image = RgbaImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                image.put_pixel(x, y, Rgba([x as u8, y as u8, (x + y) as u8, 255]));
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn crop_keeps_the_requested_pixels() {
+        let image = sample(4, 3);
+        let crop = EditOp::Crop(CropRect::new(1, 1, 2, 2).unwrap());
+        let out = crop.apply(&image).unwrap();
+        assert_eq!((out.width(), out.height()), (2, 2));
+        assert_eq!(out.get_pixel(0, 0), image.get_pixel(1, 1));
+        assert_eq!(out.get_pixel(1, 1), image.get_pixel(2, 2));
+    }
+
+    #[test]
+    fn out_of_bounds_crop_is_rejected() {
+        let image = sample(4, 3);
+        let crop = EditOp::Crop(CropRect::new(3, 2, 2, 2).unwrap());
+        assert!(crop.apply(&image).is_err());
+    }
+
+    #[test]
+    fn from_f32_clamps_to_image() {
+        let rect = CropRect::from_f32(-3.2, 1.2, 100.0, 100.0, (8, 6)).unwrap();
+        assert_eq!(rect, CropRect::new(0, 1, 8, 5).unwrap());
+    }
+
+    #[test]
+    fn from_f32_rounds_to_the_displayed_size() {
+        let rect = CropRect::from_f32(10.4, 10.4, 100.2, 50.2, (400, 300)).unwrap();
+        assert_eq!(rect, CropRect::new(10, 10, 100, 50).unwrap());
+    }
+
+    #[test]
+    fn undo_replays_from_source_and_redo_reapplies() {
+        let source = sample(8, 6);
+        let mut doc = EditDoc::new(source.clone());
+        doc.apply(EditOp::Crop(CropRect::new(1, 1, 5, 4).unwrap()))
+            .unwrap();
+        assert_eq!(doc.dimensions(), (5, 4));
+        assert!(doc.is_dirty());
+
+        doc.undo().unwrap();
+        assert_eq!(doc.dimensions(), (8, 6));
+        assert_eq!(doc.working().as_raw(), source.as_raw());
+        assert!(!doc.is_dirty());
+
+        doc.redo().unwrap();
+        assert_eq!(doc.dimensions(), (5, 4));
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn saved_ops_define_dirty_state() {
+        let mut doc = EditDoc::new(sample(6, 6));
+        doc.apply(EditOp::Crop(CropRect::new(0, 0, 3, 3).unwrap()))
+            .unwrap();
+        assert!(doc.is_dirty());
+        doc.mark_saved();
+        assert!(!doc.is_dirty());
+        doc.undo().unwrap();
+        assert!(doc.is_dirty());
+    }
+}

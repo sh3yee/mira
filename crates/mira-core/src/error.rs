@@ -17,6 +17,9 @@ pub enum Error {
 
     #[error("无法重命名 {path:?}：{message}")]
     Rename { path: PathBuf, message: String },
+
+    #[error("编辑失败：{0}")]
+    Edit(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

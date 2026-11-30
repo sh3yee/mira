@@ -8,6 +8,7 @@
 
 mod assoc;
 mod chrome;
+mod edit_mode;
 mod install;
 mod state;
 mod text_input;
@@ -28,6 +29,7 @@ use gpui::{
 use image::RgbaImage;
 use mira_core::{decode, fileops, resize, scan, view};
 
+use crate::edit_mode::{EditMode, EditSession, ExitIntent};
 use crate::text_input::TextInput;
 use crate::theme::Palette;
 
@@ -215,6 +217,16 @@ struct Viewer {
     titlebar_hovered: bool,
     /// 鼠标靠近哪条边，用来显示窗口边界提示
     edge_hint: Option<chrome::Edge>,
+    /// View / Edit 双态
+    mode: EditMode,
+    /// 编辑会话；进入 Edit 后异步解码原图，完成前为 None
+    editor: Option<EditSession>,
+    edit_loading: bool,
+    edit_error: Option<String>,
+    /// 进入编辑前的视图状态，放弃修改退出时恢复
+    edit_restore: Option<(view::View, bool)>,
+    /// 未保存确认弹层：记录确认后是回看图还是直接关窗
+    edit_exit_prompt: Option<ExitIntent>,
     title_pending: Option<String>,
     /// 系统亮/暗外观变化时重绘
     appearance_sub: Option<Subscription>,
@@ -300,6 +312,12 @@ impl Viewer {
             toast: None,
             titlebar_hovered: false,
             edge_hint: None,
+            mode: EditMode::View,
+            editor: None,
+            edit_loading: false,
+            edit_error: None,
+            edit_restore: None,
+            edit_exit_prompt: None,
             title_pending: None,
             appearance_sub: None,
             bounds_sub: None,
@@ -326,6 +344,17 @@ impl Viewer {
         self.bounds_sub = Some(
             cx.observe_window_bounds(window, |this, window, _cx| this.record_bounds(window, false)),
         );
+    }
+
+    /// 系统关闭（Alt+F4 / 任务栏关闭）先走编辑态的未保存确认。
+    fn attach_close_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(view) = handle.upgrade() else {
+                return true;
+            };
+            view.update(cx, |this, cx| this.allow_window_close(window, cx))
+        });
     }
 
     fn record_bounds(&mut self, window: &Window, _force: bool) {
@@ -696,7 +725,11 @@ impl Viewer {
         }
     }
 
-    fn on_wheel(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditMode::Edit {
+            self.on_edit_wheel(event, window, cx);
+            return;
+        }
         if self.image.0 <= 0.0 {
             return;
         }
@@ -729,9 +762,20 @@ impl Viewer {
             eprintln!("mousedown x={x:.1} y={y:.1} click={} viewport={width:.0}x{height:.0}", event.click_count);
         }
 
-        // 关闭按钮自己处理点击，别被窗口拖动抢走。
+        // 关闭按钮和标题条上的“编辑”都在右上角自己处理点击。
         if x > width - 30.0 && y < chrome::TITLEBAR_H + 2.0 {
             self.drag_last = None;
+            return;
+        }
+        if self.mode == EditMode::View && x > width - 58.0 && y < chrome::TITLEBAR_H + 2.0 {
+            self.drag_last = None;
+            return;
+        }
+
+        // Edit 态顶部 32px 是全局栏，按钮由子元素处理；不让它触发窗口拖动/缩放。
+        if self.mode == EditMode::Edit && y < edit_mode::BAR_H {
+            self.drag_last = None;
+            self.on_edit_mouse_down(event, window, cx);
             return;
         }
 
@@ -741,6 +785,13 @@ impl Viewer {
             chrome::begin_resize(window, edge);
             return;
         }
+
+        if self.mode == EditMode::Edit {
+            self.drag_last = None;
+            self.on_edit_mouse_down(event, window, cx);
+            return;
+        }
+
         if y < chrome::TITLEBAR_H {
             self.drag_last = None;
             if event.click_count == 2 {
@@ -756,7 +807,11 @@ impl Viewer {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditMode::Edit {
+            self.on_edit_mouse_move(event, window, cx);
+            return;
+        }
         let now = (f32::from(event.position.x), f32::from(event.position.y));
         let edge = chrome::edge_at(now.0, now.1, self.viewport.0, self.viewport.1);
         let titlebar = now.1 < chrome::TITLEBAR_H;
@@ -775,11 +830,23 @@ impl Viewer {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == EditMode::Edit {
+            self.on_edit_mouse_up(event, window, cx);
+            return;
+        }
         self.drag_last = None;
     }
 
     fn on_click(&mut self, event: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditMode::Edit {
+            return;
+        }
         if event.click_count() != 2 || self.image.0 <= 0.0 {
             return;
         }
@@ -801,6 +868,10 @@ impl Viewer {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditMode::Edit {
+            self.on_edit_key(event, window, cx);
+            return;
+        }
         if self.renaming.is_some() {
             self.on_rename_key(event, window, cx);
             return;
@@ -847,6 +918,7 @@ impl Viewer {
             "delete" => self.delete_current(window, cx),
             "f2" => self.begin_rename(window, cx),
             "e" if event.keystroke.modifiers.control => self.open_in_explorer(cx),
+            "e" => self.enter_edit(window, cx),
             _ => {}
         }
     }
@@ -867,6 +939,11 @@ impl Viewer {
     }
 
     fn on_drop(&mut self, paths: &ExternalPaths, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditMode::Edit {
+            self.toast = Some("退出编辑后再打开其他图片".to_owned());
+            cx.notify();
+            return;
+        }
         if let Some(path) = paths.paths().iter().find(|path| scan::is_supported(path)) {
             self.open_path(path.clone(), cx);
         }
@@ -893,6 +970,11 @@ impl Render for Viewer {
 
         if let Some(rgba) = self.pending.take() {
             self.start_texture_build(rgba, cx);
+        }
+
+        if self.mode == EditMode::Edit {
+            self.edit_loading = self.editor.is_none() && self.edit_error.is_none();
+            return self.render_edit(window, cx, palette).into_any_element();
         }
 
         if self.fit {
@@ -1175,7 +1257,32 @@ impl Render for Viewer {
                                     .text_size(px(11.))
                                     .text_color(rgb(palette.faint))
                                     .child(file_name.clone()),
-                            ),
+                            )
+                            .children(self.titlebar_hovered.then(|| {
+                                div()
+                                    .id("open-edit")
+                                    .absolute()
+                                    .right(px(27.))
+                                    .top(px(3.))
+                                    .h(px(18.))
+                                    .px(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(3.))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(palette.muted))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|style| {
+                                        style
+                                            .bg(edit_mode::tint(palette.panel_border, 0.55))
+                                            .text_color(rgb(palette.text))
+                                    })
+                                    .child("编辑")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.enter_edit(window, cx);
+                                    }))
+                            })),
                     ),
             )
             // 八向缩放：透明命中区 + 原生 WM_NCLBUTTONDOWN，比系统的几像素边框好抓
@@ -1270,10 +1377,9 @@ impl Render for Viewer {
                     .opacity(if self.titlebar_hovered { 0.9 } else { 0.35 })
                     .hover(|style| style.opacity(1.0).bg(gpui::black().opacity(0.75)))
                     .child("×")
-                    .on_click(|_, window, cx| {
-                        window.remove_window();
-                        cx.quit();
-                    }),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_requested(window, cx);
+                    })),
             )
             .child(
                 div()
@@ -1287,6 +1393,7 @@ impl Render for Viewer {
             )
             .children(rename_overlay)
             .children(toast)
+            .into_any_element()
     }
 }
 
@@ -1305,52 +1412,70 @@ fn fitted_window_size(info: decode::ImageSize, display: (f32, f32)) -> (f32, f32
 #[cfg(windows)]
 fn center_next_dialog() {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-        SetForegroundWindow, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER,
+        EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        SetForegroundWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     };
 
     struct Ctx {
         pid: u32,
-        hwnd: HWND,
+        owner: HWND,
+        dialog: HWND,
     }
 
     unsafe extern "system" fn find_dialog(hwnd: HWND, lparam: LPARAM) -> i32 {
         let ctx = unsafe { &mut *(lparam as *mut Ctx) };
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if pid != ctx.pid {
+        if pid != ctx.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
         let mut class = [0u16; 32];
         let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
         if len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "#32770" {
-            ctx.hwnd = hwnd;
-            return 0;
+            ctx.dialog = hwnd;
+            return 1;
+        }
+        if ctx.owner.is_null() {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                && rect.right - rect.left > 400
+                && rect.bottom - rect.top > 300
+            {
+                ctx.owner = hwnd;
+            }
         }
         1
     }
 
-    // rfd 的对话框没有 owner，系统会把 960×540 的对话框摆在屏幕左上角。
-    // 这里等它出现后挪到屏幕正中；用本进程的 DPI 上下文计算，混合 DPI 也不会偏。
+    // rfd 的对话框没有 owner，系统会把它摆在主屏。这里等它出现后挪到
+    // Mira 窗口所在显示器的中央；多屏和混合 DPI 下都不会跑到主屏去。
     std::thread::spawn(|| {
         let mut ctx = Ctx {
             pid: std::process::id(),
-            hwnd: std::ptr::null_mut(),
+            owner: std::ptr::null_mut(),
+            dialog: std::ptr::null_mut(),
         };
         for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(30));
             unsafe { EnumWindows(Some(find_dialog), &mut ctx as *mut Ctx as LPARAM) };
-            if !ctx.hwnd.is_null() {
+            if !ctx.dialog.is_null() {
                 break;
             }
         }
-        if ctx.hwnd.is_null() {
+        if ctx.dialog.is_null() {
             return;
         }
         // 没有 owner 的对话框可能开在别的窗口后面，先把它提到前台。
-        unsafe { SetForegroundWindow(ctx.hwnd) };
+        unsafe { SetForegroundWindow(ctx.dialog) };
         // 文件对话框会恢复上次的位置，恢复动作发生在我们第一次移动之后，
         // 所以多摆几次，最后一次盖过它的恢复。
         for _ in 0..3 {
@@ -1362,18 +1487,42 @@ fn center_next_dialog() {
                     right: 0,
                     bottom: 0,
                 };
-                if GetWindowRect(ctx.hwnd, &mut rect) == 0 {
+                if GetWindowRect(ctx.dialog, &mut rect) == 0 {
                     return;
                 }
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
-                let cx = GetSystemMetrics(SM_CXSCREEN);
-                let cy = GetSystemMetrics(SM_CYSCREEN);
+                let monitor = MonitorFromWindow(
+                    if ctx.owner.is_null() { ctx.dialog } else { ctx.owner },
+                    MONITOR_DEFAULTTONEAREST,
+                );
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    rcWork: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    dwFlags: 0,
+                };
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                let work = info.rcWork;
+                let x = work.left + ((work.right - work.left) - width) / 2;
+                let y = work.top + ((work.bottom - work.top) - height) / 2;
                 SetWindowPos(
-                    ctx.hwnd,
+                    ctx.dialog,
                     std::ptr::null_mut(),
-                    (cx - width) / 2,
-                    (cy - height) / 2,
+                    x,
+                    y,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1622,6 +1771,7 @@ fn main() {
                 view.update(cx, |view, cx| {
                     view.attach_appearance(window, cx);
                     view.attach_bounds_memory(window, cx);
+                    view.attach_close_guard(window, cx);
                 });
                 view
             },
