@@ -63,10 +63,21 @@ impl CropRect {
     }
 }
 
+/// 裁剪后的形状。矩形之外，导出图在形状外部保留透明像素。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CropShape {
+    #[default]
+    Rectangle,
+    Ellipse,
+    Rounded,
+}
+
 /// 一次可撤销的编辑操作。坐标相对于执行该操作时的图像。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EditOp {
     Crop(CropRect),
+    /// 按形状裁剪；矩形以外的区域变成透明像素。
+    CropShape { rect: CropRect, shape: CropShape },
     /// 顺时针或逆时针旋转 90°。
     Rotate90 { clockwise: bool },
     FlipHorizontal,
@@ -77,6 +88,51 @@ pub enum EditOp {
 
 /// 输出图允许的最大像素数，避免误输入把内存打爆。
 const MAX_OUTPUT_PIXELS: u64 = 100_000_000;
+
+/// 圆角半径按短边的比例计算，保证预览与导出比例一致。
+pub const ROUNDED_RADIUS_RATIO: f32 = 0.12;
+
+fn apply_shape_mask(image: &mut RgbaImage, shape: CropShape) {
+    if shape == CropShape::Rectangle || image.width() == 0 || image.height() == 0 {
+        return;
+    }
+    let width = image.width() as f32;
+    let height = image.height() as f32;
+    let radius = (width.min(height) * ROUNDED_RADIUS_RATIO).min(width * 0.5).min(height * 0.5);
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let mut covered = 0u8;
+            for sy in [0.25, 0.75] {
+                for sx in [0.25, 0.75] {
+                    let px = x as f32 + sx;
+                    let py = y as f32 + sy;
+                    let inside = match shape {
+                        CropShape::Rectangle => true,
+                        CropShape::Ellipse => {
+                            let nx = (px - width * 0.5) / (width * 0.5);
+                            let ny = (py - height * 0.5) / (height * 0.5);
+                            nx * nx + ny * ny <= 1.0
+                        }
+                        CropShape::Rounded => {
+                            let cx = px.clamp(radius, width - radius);
+                            let cy = py.clamp(radius, height - radius);
+                            let dx = px - cx;
+                            let dy = py - cy;
+                            dx * dx + dy * dy <= radius * radius
+                        }
+                    };
+                    if inside {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered < 4 {
+                let pixel = image.get_pixel_mut(x, y);
+                pixel[3] = ((u16::from(pixel[3]) * u16::from(covered)) / 4) as u8;
+            }
+        }
+    }
+}
 
 impl EditOp {
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
@@ -94,6 +150,23 @@ impl EditOp {
                     )));
                 }
                 Ok(imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height).to_image())
+            }
+            EditOp::CropShape { rect, shape } => {
+                if !rect.fits((image.width(), image.height())) {
+                    return Err(Error::Edit(format!(
+                        "裁剪区域超出图像：{}×{} @ {},{}（图像 {}×{}）",
+                        rect.width,
+                        rect.height,
+                        rect.x,
+                        rect.y,
+                        image.width(),
+                        image.height()
+                    )));
+                }
+                let mut out =
+                    imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height).to_image();
+                apply_shape_mask(&mut out, shape);
+                Ok(out)
             }
             EditOp::Rotate90 { clockwise } => Ok(if clockwise {
                 imageops::rotate90(image)
@@ -242,6 +315,33 @@ mod tests {
         assert_eq!((out.width(), out.height()), (2, 2));
         assert_eq!(out.get_pixel(0, 0), image.get_pixel(1, 1));
         assert_eq!(out.get_pixel(1, 1), image.get_pixel(2, 2));
+    }
+
+    #[test]
+    fn ellipse_crop_clears_the_corners_but_keeps_the_center() {
+        let image = sample(10, 10);
+        let crop = EditOp::CropShape {
+            rect: CropRect::new(0, 0, 10, 10).unwrap(),
+            shape: CropShape::Ellipse,
+        };
+        let out = crop.apply(&image).unwrap();
+        assert_eq!((out.width(), out.height()), (10, 10));
+        assert_eq!(out.get_pixel(0, 0)[3], 0);
+        assert_eq!(out.get_pixel(9, 9)[3], 0);
+        assert_eq!(out.get_pixel(5, 5)[3], 255);
+    }
+
+    #[test]
+    fn rounded_crop_clears_only_the_corners() {
+        let image = sample(20, 10);
+        let crop = EditOp::CropShape {
+            rect: CropRect::new(0, 0, 20, 10).unwrap(),
+            shape: CropShape::Rounded,
+        };
+        let out = crop.apply(&image).unwrap();
+        assert!(out.get_pixel(0, 0)[3] < 255);
+        assert!(out.get_pixel(19, 9)[3] < 255);
+        assert_eq!(out.get_pixel(10, 5)[3], 255);
     }
 
     #[test]

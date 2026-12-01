@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollDelta, ScrollWheelEvent, Window,
-    canvas, div, point, prelude::*, px, rgb, size, svg,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, RenderImage, ScrollDelta, ScrollWheelEvent,
+    Window, canvas, div, point, prelude::*, px, rgb, size, svg,
 };
 use image::RgbaImage;
-use mira_core::edit::{CropRect, EditDoc, EditOp, export};
+use mira_core::edit::{CropRect, CropShape, EditDoc, EditOp, ROUNDED_RADIUS_RATIO, export};
 use mira_core::{decode, fileops, resize, view};
 
 use crate::text_input::TextInput;
@@ -225,6 +225,28 @@ impl CropAspect {
     }
 }
 
+const CROP_SHAPES: [CropShape; 3] = [
+    CropShape::Rectangle,
+    CropShape::Ellipse,
+    CropShape::Rounded,
+];
+
+fn crop_shape_label(shape: CropShape) -> &'static str {
+    match shape {
+        CropShape::Rectangle => "矩形",
+        CropShape::Ellipse => "椭圆",
+        CropShape::Rounded => "圆角",
+    }
+}
+
+fn crop_shape_id(shape: CropShape) -> &'static str {
+    match shape {
+        CropShape::Rectangle => "crop-shape-rectangle",
+        CropShape::Ellipse => "crop-shape-ellipse",
+        CropShape::Rounded => "crop-shape-rounded",
+    }
+}
+
 /// 在图像中央放一个 80% 大小的固定比例选框。
 fn centered_aspect_crop(bounds: (f32, f32), ratio: f32) -> CropRectF {
     let mut width = bounds.0 * 0.8;
@@ -349,6 +371,7 @@ pub(crate) struct EditSession {
     crop: Option<CropRectF>,
     crop_drag: Option<CropDrag>,
     crop_aspect: CropAspect,
+    crop_shape: CropShape,
     resize_width: u32,
     resize_height: u32,
     resize_lock: bool,
@@ -370,6 +393,7 @@ impl EditSession {
             crop: None,
             crop_drag: None,
             crop_aspect: CropAspect::Free,
+            crop_shape: CropShape::Rectangle,
             resize_width: width,
             resize_height: height,
             resize_lock: true,
@@ -669,7 +693,10 @@ impl Viewer {
             return;
         };
         let dimensions = editor.doc.dimensions();
-        if selection.is_full((dimensions.0 as f32, dimensions.1 as f32)) {
+        let shape = editor.crop_shape;
+        if shape == CropShape::Rectangle
+            && selection.is_full((dimensions.0 as f32, dimensions.1 as f32))
+        {
             editor.crop = None;
             cx.notify();
             return;
@@ -686,10 +713,16 @@ impl Viewer {
             return;
         };
 
-        match editor.doc.apply(EditOp::Crop(rect)) {
+        let op = if shape == CropShape::Rectangle {
+            EditOp::Crop(rect)
+        } else {
+            EditOp::CropShape { rect, shape }
+        };
+        match editor.doc.apply(op) {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.crop_shape = CropShape::Rectangle;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -748,6 +781,13 @@ impl Viewer {
                 .unwrap_or_else(|| centered_aspect_crop(bounds, ratio));
             editor.crop = Some(rect);
             editor.crop_drag = None;
+        }
+        cx.notify();
+    }
+
+    fn set_crop_shape(&mut self, shape: CropShape, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.crop_shape = shape;
         }
         cx.notify();
     }
@@ -1746,6 +1786,11 @@ impl Viewer {
             .as_ref()
             .map(|editor| editor.crop_aspect)
             .unwrap_or(CropAspect::Free);
+        let active_shape = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.crop_shape)
+            .unwrap_or(CropShape::Rectangle);
         body = body.child(
             div()
                 .text_size(px(11.))
@@ -1798,6 +1843,51 @@ impl Viewer {
                 .text_size(px(11.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(palette.muted))
+                .child("形状"),
+        );
+        let mut shape_row = div().flex().gap(px(6.));
+        for &shape in &CROP_SHAPES {
+            let active = shape == active_shape;
+            let mut chip = div()
+                .id(crop_shape_id(shape))
+                .flex_1()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if active {
+                    Hsla::from(rgb(palette.accent))
+                } else {
+                    Hsla::from(rgb(palette.panel_border))
+                })
+                .bg(if active {
+                    tint(palette.accent, 0.14)
+                } else {
+                    Hsla::from(rgb(palette.panel))
+                })
+                .text_size(px(11.))
+                .text_color(rgb(if active {
+                    palette.accent
+                } else {
+                    palette.muted
+                }))
+                .cursor(CursorStyle::PointingHand)
+                .child(crop_shape_label(shape));
+            if !active {
+                chip = chip.hover(|style| style.bg(tint(palette.panel_border, 0.5)));
+            }
+            shape_row = shape_row.child(
+                chip.on_click(cx.listener(move |this, _, _, cx| this.set_crop_shape(shape, cx))),
+            );
+        }
+        body = body.child(shape_row);
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.muted))
                 .child("裁剪区域"),
         );
         if let Some(crop) = crop {
@@ -1812,7 +1902,10 @@ impl Viewer {
         }
 
         let can_apply = crop
-            .map(|rect| !rect.is_full((dimensions.0 as f32, dimensions.1 as f32)))
+            .map(|rect| {
+                active_shape != CropShape::Rectangle
+                    || !rect.is_full((dimensions.0 as f32, dimensions.1 as f32))
+            })
             .unwrap_or(false);
         let mut actions = div().flex().gap(px(8.)).mt(px(4.));
         let reset = div()
@@ -1843,6 +1936,7 @@ impl Viewer {
                         width: bounds.0.max(1.0),
                         height: bounds.1.max(1.0),
                     });
+                    editor.crop_shape = CropShape::Rectangle;
                     editor.crop_drag = None;
                 }
                 cx.notify();
@@ -2571,6 +2665,7 @@ impl Viewer {
             return None;
         }
         let crop = editor.crop?;
+        let shape = editor.crop_shape;
         let geom = self.edit_geom()?;
         if geom.scale <= 0.0 {
             return None;
@@ -2591,70 +2686,103 @@ impl Viewer {
         let left_w = (sel_x - image_x).max(0.0);
         let right_x = sel_x + sel_w;
         let right_w = (image_x + image_w - right_x).max(0.0);
-        if top_h > 0.0 {
+        if shape == CropShape::Rectangle {
+            if top_h > 0.0 {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(image_x))
+                        .top(px(image_y))
+                        .w(px(image_w))
+                        .h(px(top_h))
+                        .bg(dim),
+                );
+            }
+            if bottom_h > 0.0 {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(image_x))
+                        .top(px(bottom_y))
+                        .w(px(image_w))
+                        .h(px(bottom_h))
+                        .bg(dim),
+                );
+            }
+            if left_w > 0.0 {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(image_x))
+                        .top(px(sel_y))
+                        .w(px(left_w))
+                        .h(px(sel_h))
+                        .bg(dim),
+                );
+            }
+            if right_w > 0.0 {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(right_x))
+                        .top(px(sel_y))
+                        .w(px(right_w))
+                        .h(px(sel_h))
+                        .bg(dim),
+                );
+            }
+        } else {
+            let image_rect = (image_x, image_y, image_w, image_h);
+            let selection_rect = (sel_x, sel_y, sel_w, sel_h);
             overlay = overlay.child(
-                div()
-                    .absolute()
-                    .left(px(image_x))
-                    .top(px(image_y))
-                    .w(px(image_w))
-                    .h(px(top_h))
-                    .bg(dim),
-            );
-        }
-        if bottom_h > 0.0 {
-            overlay = overlay.child(
-                div()
-                    .absolute()
-                    .left(px(image_x))
-                    .top(px(bottom_y))
-                    .w(px(image_w))
-                    .h(px(bottom_h))
-                    .bg(dim),
-            );
-        }
-        if left_w > 0.0 {
-            overlay = overlay.child(
-                div()
-                    .absolute()
-                    .left(px(image_x))
-                    .top(px(sel_y))
-                    .w(px(left_w))
-                    .h(px(sel_h))
-                    .bg(dim),
-            );
-        }
-        if right_w > 0.0 {
-            overlay = overlay.child(
-                div()
-                    .absolute()
-                    .left(px(right_x))
-                    .top(px(sel_y))
-                    .w(px(right_w))
-                    .h(px(sel_h))
-                    .bg(dim),
+                canvas(
+                    move |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(path) =
+                            shape_hole_path(shape, image_rect, selection_rect)
+                        {
+                            window.paint_path(path, dim);
+                        }
+                        if let Some(path) =
+                            shape_outline_path(shape, selection_rect, 3.0)
+                        {
+                            window.paint_path(path, gpui::black().opacity(0.8));
+                        }
+                        if let Some(path) =
+                            shape_outline_path(shape, selection_rect, 1.2)
+                        {
+                            window.paint_path(path, gpui::white().opacity(0.92));
+                        }
+                    },
+                )
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .size_full(),
             );
         }
 
-        let outline = div()
-            .absolute()
-            .left(px(sel_x - 1.0))
-            .top(px(sel_y - 1.0))
-            .w(px(sel_w + 2.0))
-            .h(px(sel_h + 2.0))
-            .border_1()
-            .border_color(gpui::black().opacity(0.8));
-        let border = div()
-            .absolute()
-            .left(px(sel_x))
-            .top(px(sel_y))
-            .w(px(sel_w))
-            .h(px(sel_h))
-            .border_1()
-            .border_color(gpui::white().opacity(0.9));
-        overlay = overlay.child(outline).child(border);
+        if shape == CropShape::Rectangle {
+            let outline = div()
+                .absolute()
+                .left(px(sel_x - 1.0))
+                .top(px(sel_y - 1.0))
+                .w(px(sel_w + 2.0))
+                .h(px(sel_h + 2.0))
+                .border_1()
+                .border_color(gpui::black().opacity(0.8));
+            let border = div()
+                .absolute()
+                .left(px(sel_x))
+                .top(px(sel_y))
+                .w(px(sel_w))
+                .h(px(sel_h))
+                .border_1()
+                .border_color(gpui::white().opacity(0.9));
+            overlay = overlay.child(outline).child(border);
+        }
 
-        if sel_w > 24.0 && sel_h > 24.0 {
+        if shape == CropShape::Rectangle && sel_w > 24.0 && sel_h > 24.0 {
             for (left, top, width, height) in [
                 (sel_x + sel_w / 3.0, sel_y, 1.0, sel_h),
                 (sel_x + sel_w * 2.0 / 3.0, sel_y, 1.0, sel_h),
@@ -2719,6 +2847,130 @@ impl Viewer {
 
         Some(overlay.into_any_element())
     }
+}
+
+fn push_arc(
+    points: &mut Vec<(f32, f32)>,
+    center: (f32, f32),
+    radius: f32,
+    start: f32,
+    end: f32,
+    steps: usize,
+) {
+    for step in 1..=steps {
+        let t = start + (end - start) * step as f32 / steps as f32;
+        points.push((center.0 + radius * t.cos(), center.1 + radius * t.sin()));
+    }
+}
+
+fn shape_points(shape: CropShape, rect: (f32, f32, f32, f32)) -> Vec<(f32, f32)> {
+    let (x, y, width, height) = rect;
+    match shape {
+        CropShape::Rectangle => vec![(x, y), (x + width, y), (x + width, y + height), (x, y + height)],
+        CropShape::Ellipse => (0..96)
+            .map(|step| {
+                let angle = std::f32::consts::TAU * step as f32 / 96.0;
+                (
+                    x + width * 0.5 + width * 0.5 * angle.cos(),
+                    y + height * 0.5 + height * 0.5 * angle.sin(),
+                )
+            })
+            .collect(),
+        CropShape::Rounded => {
+            let radius = (width.min(height) * ROUNDED_RADIUS_RATIO)
+                .min(width * 0.5)
+                .min(height * 0.5);
+            if radius <= 0.5 {
+                return shape_points(CropShape::Rectangle, rect);
+            }
+            let mut points = Vec::new();
+            points.push((x + radius, y));
+            points.push((x + width - radius, y));
+            push_arc(
+                &mut points,
+                (x + width - radius, y + radius),
+                radius,
+                -std::f32::consts::FRAC_PI_2,
+                0.0,
+                6,
+            );
+            points.push((x + width, y + radius));
+            points.push((x + width, y + height - radius));
+            push_arc(
+                &mut points,
+                (x + width - radius, y + height - radius),
+                radius,
+                0.0,
+                std::f32::consts::FRAC_PI_2,
+                6,
+            );
+            points.push((x + width - radius, y + height));
+            points.push((x + radius, y + height));
+            push_arc(
+                &mut points,
+                (x + radius, y + height - radius),
+                radius,
+                std::f32::consts::FRAC_PI_2,
+                std::f32::consts::PI,
+                6,
+            );
+            points.push((x, y + height - radius));
+            points.push((x, y + radius));
+            push_arc(
+                &mut points,
+                (x + radius, y + radius),
+                radius,
+                std::f32::consts::PI,
+                std::f32::consts::PI * 1.5,
+                6,
+            );
+            points
+        }
+    }
+}
+
+fn shape_hole_path(
+    shape: CropShape,
+    image_rect: (f32, f32, f32, f32),
+    selection_rect: (f32, f32, f32, f32),
+) -> Option<gpui::Path<Pixels>> {
+    let outer = shape_points(CropShape::Rectangle, image_rect);
+    let inner = shape_points(shape, selection_rect);
+    if inner.len() < 3 {
+        return None;
+    }
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(outer[0].0), px(outer[0].1)));
+    for (x, y) in outer.iter().skip(1) {
+        builder.line_to(point(px(*x), px(*y)));
+    }
+    builder.close();
+    if let Some((x, y)) = inner.last() {
+        builder.move_to(point(px(*x), px(*y)));
+    }
+    for (x, y) in inner.iter().rev().skip(1) {
+        builder.line_to(point(px(*x), px(*y)));
+    }
+    builder.close();
+    builder.build().ok()
+}
+
+fn shape_outline_path(
+    shape: CropShape,
+    selection_rect: (f32, f32, f32, f32),
+    width: f32,
+) -> Option<gpui::Path<Pixels>> {
+    let points = shape_points(shape, selection_rect);
+    if points.len() < 3 {
+        return None;
+    }
+    let mut builder = PathBuilder::stroke(px(width));
+    builder.move_to(point(px(points[0].0), px(points[0].1)));
+    for (x, y) in points.iter().skip(1) {
+        builder.line_to(point(px(*x), px(*y)));
+    }
+    builder.close();
+    builder.build().ok()
 }
 
 fn crop_handle_at(crop: CropRectF, point: (f32, f32), geom: EditGeom) -> Option<DragKind> {
