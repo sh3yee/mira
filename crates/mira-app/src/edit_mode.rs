@@ -1707,19 +1707,12 @@ impl Viewer {
             .unwrap_or(EditTool::Crop);
         let max_h = (self.viewport.1 - BAR_H - CARD_MARGIN - FLOATING_BOTTOM).max(220.0);
 
-        let card_h = max_h.min(match (self.rotate_section_open, self.resize_section_open) {
-            (false, false) => 590.0,
-            (true, false) => 650.0,
-            (false, true) => 720.0,
-            (true, true) => 800.0,
-        });
-
         div()
             .absolute()
             .right(px(RAIL_W + CARD_MARGIN))
             .top(px(BAR_H + CARD_MARGIN))
             .w(px(INSPECTOR_W))
-            .h(px(card_h))
+            .h(px(max_h))
             .flex()
             .flex_col()
             .bg(rgb(palette.panel))
