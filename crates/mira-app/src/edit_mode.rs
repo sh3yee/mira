@@ -114,19 +114,6 @@ impl EditTool {
     pub(crate) fn ready(self) -> bool {
         matches!(self, EditTool::Crop | EditTool::Rotate)
     }
-
-    fn roadmap(self) -> &'static str {
-        match self {
-            EditTool::Crop => "拖动框选裁剪区域，Enter 应用。",
-            EditTool::Rotate => "90° 旋转、水平/垂直翻转、改尺寸。",
-            EditTool::Annotate => "E2：文字、矩形、椭圆、箭头、画笔、序号。",
-            EditTool::Adjust => "E3：亮度、对比度、饱和度、色温。",
-            EditTool::Filter => "E3：滤镜预设与强度。",
-            EditTool::Watermark => "E2：文字/图片水印、透明度、平铺。",
-            EditTool::Sticker => "E2：贴纸、素材与模板。",
-            EditTool::Ai => "E5：抠图、消除、放大、修复。",
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1822,13 +1809,6 @@ impl Viewer {
                     &format!("x {} · y {}", crop.x.round() as u32, crop.y.round() as u32),
                     palette,
                 ));
-        } else {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.text))
-                    .child("在图上拖动框选"),
-            );
         }
 
         let can_apply = crop
@@ -1900,18 +1880,6 @@ impl Viewer {
             body = body
                 .child(actions)
                 .child(self.render_rotate_inspector_content(palette, cx));
-        } else {
-            body = body.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(palette.faint))
-                    .child(format!(
-                        "{}（当前 {}×{}）",
-                        tool.roadmap(),
-                        dimensions.0 as u32,
-                        dimensions.1 as u32
-                    )),
-            );
         }
 
         body.id("edit-inspector-scroll")
@@ -1928,7 +1896,6 @@ impl Viewer {
         let Some(editor) = self.editor.as_ref() else {
             return div().into_any_element();
         };
-        let dimensions = editor.doc.dimensions();
         let active_field = editor.resize_input.as_ref().map(|state| state.field);
         let can_resize = editor.resize_is_changed();
         let rotate_open = self.rotate_section_open;
@@ -2122,16 +2089,6 @@ impl Viewer {
                 this.apply_resize(window, cx);
             }));
         body = body.child(apply);
-
-        body = body.child(
-            div()
-                .text_size(px(10.))
-                .text_color(rgb(palette.faint))
-                .child(format!(
-                    "当前 {}×{} · 旋转/翻转立即生效",
-                    dimensions.0, dimensions.1
-                )),
-        );
         }
 
         body.into_any_element()
