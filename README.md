@@ -91,4 +91,4 @@ cargo test -p mira-core
 - `docs/REQUIREMENTS.md` — 需求 v1.0（已定稿；2026-11-30 追加编辑方向）
 - `docs/EDITING.md` — 图片编辑模式、WPS 功能对标与 E0–E6 分期
 - `docs/ARCHITECTURE.md` — 架构与线程模型
-- `spikes/001-gpui-shell/` — GPUI 可行性验证（已通过，含实测数据）
+- `docs/GPUI-VALIDATION.md` — GPUI 0.2.2 可行性验证结论（原 spike 001，已归档）

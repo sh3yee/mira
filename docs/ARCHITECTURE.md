@@ -5,8 +5,7 @@
 ```
 mira/
 ├── Cargo.toml            # [workspace]
-├── docs/
-├── spikes/               # 一次性验证，代码不进正式 crate
+├── docs/                 # 需求、架构、编辑、GPUI 验证记录
 └── crates/
     ├── mira-core/        # 纯逻辑库，不依赖任何 GUI crate
     └── mira-app/         # GPUI 壳，产物 mira.exe
