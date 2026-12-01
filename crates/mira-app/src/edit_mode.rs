@@ -58,9 +58,8 @@ pub(crate) enum EditTool {
     Ai,
 }
 
-pub(crate) const TOOLS: [EditTool; 8] = [
+pub(crate) const TOOLS: [EditTool; 7] = [
     EditTool::Crop,
-    EditTool::Rotate,
     EditTool::Annotate,
     EditTool::Adjust,
     EditTool::Filter,
@@ -93,6 +92,22 @@ impl EditTool {
             EditTool::Watermark => "水印",
             EditTool::Sticker => "素材",
             EditTool::Ai => "AI",
+        }
+    }
+
+    /// 一级入口归集：WPS 把裁剪、旋转、翻转、改尺寸放在同一个「裁剪旋转」里。
+    pub(crate) fn group(self) -> Self {
+        match self {
+            EditTool::Rotate => EditTool::Crop,
+            other => other,
+        }
+    }
+
+    pub(crate) fn category_label(self) -> &'static str {
+        if matches!(self, EditTool::Crop | EditTool::Rotate) {
+            "裁剪旋转"
+        } else {
+            self.label()
         }
     }
 
@@ -637,12 +652,42 @@ impl Viewer {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if editor.tool.group() == tool.group() && editor.tool != tool {
+            // 已经在这个一级工具里（例如正停在「旋转」子页），点竖轨不要弹回「裁剪」。
+            cx.notify();
+            return;
+        }
         if editor.tool != tool {
             editor.tool = tool;
             editor.crop = None;
             editor.crop_drag = None;
         }
         if tool == EditTool::Crop && editor.crop.is_none() {
+            let bounds = editor.dimensions();
+            editor.crop = Some(CropRectF {
+                x: 0.0,
+                y: 0.0,
+                width: bounds.0.max(1.0),
+                height: bounds.1.max(1.0),
+            });
+        }
+        cx.notify();
+    }
+
+    /// 在「裁剪旋转」卡内切换二级页；不丢当前裁剪框，切回时可继续调整。
+    fn set_geometry_tab(&mut self, tab: EditTool, cx: &mut Context<Self>) {
+        if !matches!(tab, EditTool::Crop | EditTool::Rotate) {
+            return;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.tool == tab {
+            return;
+        }
+        editor.tool = tab;
+        editor.crop_drag = None;
+        if tab == EditTool::Crop && editor.crop.is_none() {
             let bounds = editor.dimensions();
             editor.crop = Some(CropRectF {
                 x: 0.0,
@@ -1630,7 +1675,7 @@ impl Viewer {
                 .iter()
                 .position(|candidate| *candidate == tool)
                 .unwrap_or(0);
-            let is_active = tool == active;
+            let is_active = tool == active.group();
             let ready = tool.ready() && ready_editor;
             let icon_color = if is_active {
                 0xFFFFFF
@@ -1696,8 +1741,7 @@ impl Viewer {
             .flex()
             .flex_col()
             .bg(rgb(palette.panel))
-            .rounded_tl(px(12.))
-            .rounded_tr(px(12.))
+            .rounded(px(12.))
             .border_1()
             .border_color(rgb(palette.panel_border))
             .overflow_hidden()
@@ -1714,7 +1758,7 @@ impl Viewer {
                             .text_size(px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text))
-                            .child(tool.label()),
+                            .child(tool.category_label()),
                     )
                     .child(
                         div()
@@ -1724,8 +1768,78 @@ impl Viewer {
                     ),
             )
             .child(div().mx(px(12.)).h(px(1.)).bg(rgb(palette.panel_border)))
+            .child(self.render_geometry_tabs(palette, tool, cx))
             .child(self.render_edit_inspector_body(palette, cx))
             .into_any_element()
+    }
+
+    /// 「裁剪旋转」卡内的二级页签：裁剪 / 旋转。
+    fn render_geometry_tabs(
+        &self,
+        palette: Palette,
+        active: EditTool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !matches!(active, EditTool::Crop | EditTool::Rotate) {
+            return div().into_any_element();
+        }
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(18.))
+            .px(px(16.))
+            .pt(px(8.))
+            .pb(px(2.));
+        for (tab, label) in [
+            (EditTool::Crop, "裁剪"),
+            (EditTool::Rotate, "旋转"),
+        ] {
+            let is_active = active == tab;
+            let color = if is_active {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            let mut item = div()
+                .id(if tab == EditTool::Crop {
+                    "edit-tab-crop"
+                } else {
+                    "edit-tab-rotate"
+                })
+                .h(px(28.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_between()
+                .pt(px(4.))
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(11.))
+                .font_weight(if is_active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(rgb(color))
+                .child(label)
+                .child(
+                    div()
+                        .h(px(2.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(if is_active {
+                            Hsla::from(rgb(palette.accent))
+                        } else {
+                            Hsla::from(rgb(palette.panel))
+                        }),
+                );
+            if !is_active {
+                item = item.hover(|style| style.bg(tint(palette.text, 0.05)));
+            }
+            row = row.child(
+                item.on_click(cx.listener(move |this, _, _, cx| this.set_geometry_tab(tab, cx))),
+            );
+        }
+        row.into_any_element()
     }
 
     fn render_edit_inspector_body(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -2585,6 +2699,9 @@ impl Viewer {
 
     fn render_crop_overlay(&self, _palette: Palette) -> Option<AnyElement> {
         let editor = self.editor.as_ref()?;
+        if editor.tool != EditTool::Crop {
+            return None;
+        }
         let crop = editor.crop?;
         let geom = self.edit_geom()?;
         if geom.scale <= 0.0 {
