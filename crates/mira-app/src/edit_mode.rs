@@ -231,6 +231,14 @@ const CROP_SHAPES: [CropShape; 3] = [
     CropShape::Rounded,
 ];
 
+/// 输出尺寸预设：标签、宽、高。
+const RESIZE_PRESETS: [(&str, u32, u32); 4] = [
+    ("1080p", 1920, 1080),
+    ("720p", 1280, 720),
+    ("方形", 1080, 1080),
+    ("A4", 2480, 3508),
+];
+
 fn crop_shape_label(shape: CropShape) -> &'static str {
     match shape {
         CropShape::Rectangle => "矩形",
@@ -849,6 +857,17 @@ impl Viewer {
             window.focus(&self.focus);
             cx.notify();
         }
+    }
+
+    fn set_resize_preset(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        self.commit_resize_input(None, cx);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.resize_width = width.max(1);
+            editor.resize_height = height.max(1);
+            editor.resize_lock = false;
+            editor.resize_input = None;
+        }
+        cx.notify();
     }
 
     fn apply_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2100,7 +2119,8 @@ impl Viewer {
                     cx.listener(|this, _, window, cx| {
                         this.begin_resize_input(ResizeField::Height, window, cx);
                     }),
-                ));
+                ))
+                .child(self.render_resize_presets(palette, cx));
         }
 
         if resize_open {
@@ -2186,6 +2206,49 @@ impl Viewer {
         }
 
         body.into_any_element()
+    }
+
+    fn render_resize_presets(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut row = div().flex().gap(px(6.)).mt(px(2.));
+        for (label, width, height) in RESIZE_PRESETS {
+            let active = editor.resize_width == width && editor.resize_height == height;
+            let chip = div()
+                .id(label)
+                .flex_1()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if active {
+                    Hsla::from(rgb(palette.accent))
+                } else {
+                    Hsla::from(rgb(palette.panel_border))
+                })
+                .bg(if active {
+                    tint(palette.accent, 0.14)
+                } else {
+                    Hsla::from(rgb(palette.panel))
+                })
+                .text_size(px(10.))
+                .text_color(rgb(if active { palette.accent } else { palette.muted }))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_resize_preset(width, height, cx);
+                }));
+            row = row.child(chip);
+        }
+        row.into_any_element()
     }
 
     fn render_edit_global_bar(
