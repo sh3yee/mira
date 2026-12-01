@@ -234,6 +234,9 @@ struct Viewer {
     edit_restore: Option<(view::View, bool)>,
     /// 未保存确认弹层：记录确认后是回看图还是直接关窗
     edit_exit_prompt: Option<ExitIntent>,
+    /// 「裁剪旋转」卡内的折叠区；默认收起，和 WPS 的参数面板一致
+    rotate_section_open: bool,
+    resize_section_open: bool,
     title_pending: Option<String>,
     /// 系统亮/暗外观变化时重绘
     appearance_sub: Option<Subscription>,
@@ -327,6 +330,8 @@ impl Viewer {
             edit_error: None,
             edit_restore: None,
             edit_exit_prompt: None,
+            rotate_section_open: false,
+            resize_section_open: false,
             title_pending: None,
             appearance_sub: None,
             bounds_sub: None,
