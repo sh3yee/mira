@@ -9,6 +9,7 @@
 mod assoc;
 mod chrome;
 mod edit_mode;
+mod icons;
 mod install;
 mod state;
 mod text_input;
@@ -20,11 +21,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Application, Bounds, ClickEvent, Context, Corners, CursorStyle,
-    Entity, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, ease_out_quint, point,
-    prelude::*, px, rgb, size,
+    Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, Context, Corners,
+    CursorStyle, Entity, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div,
+    ease_out_quint, point, prelude::*, px, rgb, size, svg,
 };
 use image::RgbaImage;
 use mira_core::{decode, fileops, resize, scan, view};
@@ -37,6 +38,9 @@ use crate::theme::Palette;
 const CACHE_CAP: usize = 5;
 /// 索引条最多显示多少条线（仍会按窗口高度收窄）
 const MAX_TICKS: usize = 40;
+/// View/Edit 共用的上下 chrome 高度，和 WPS 看图对齐。
+const HEADER_H: f32 = edit_mode::BAR_H;
+const FOOTER_H: f32 = edit_mode::STATUS_H;
 
 /// 性能验收模式：`--bench` 打首帧耗时，`--bench-fps` 连续重绘 3 秒打帧率。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,8 +217,11 @@ struct Viewer {
     preloading: HashSet<PathBuf>,
     renaming: Option<RenameState>,
     toast: Option<String>,
-    /// 鼠标是否停在顶部，用来显示标题条
-    titlebar_hovered: bool,
+    /// 鼠标是否在窗口内；在就显示上下栏，移出立即收起
+    chrome_visible: bool,
+    /// 是否已经历过一次显示（用于避免启动时先闪一下）
+    chrome_anim_seen: bool,
+    chrome_anim_epoch: u64,
     /// 鼠标靠近哪条边，用来显示窗口边界提示
     edge_hint: Option<chrome::Edge>,
     /// View / Edit 双态
@@ -310,7 +317,9 @@ impl Viewer {
             preloading: HashSet::new(),
             renaming: None,
             toast: None,
-            titlebar_hovered: false,
+            chrome_visible: false,
+            chrome_anim_seen: false,
+            chrome_anim_epoch: 0,
             edge_hint: None,
             mode: EditMode::View,
             editor: None,
@@ -741,9 +750,16 @@ impl Viewer {
             return;
         }
 
-        let cursor = (f32::from(event.position.x), f32::from(event.position.y));
+        let cursor = (
+            f32::from(event.position.x),
+            f32::from(event.position.y) - self.canvas_top(),
+        );
+        let canvas = self.canvas_size();
+        if cursor.1 < 0.0 || cursor.1 > canvas.1 {
+            return;
+        }
         let target = self.view.scale * 1.2f32.powf(delta / 3.0);
-        self.view = view::zoom_at(self.image, self.viewport, self.view, cursor, target);
+        self.view = view::zoom_at(self.image, canvas, self.view, cursor, target);
         self.fit = false;
         cx.notify();
     }
@@ -762,24 +778,23 @@ impl Viewer {
             eprintln!("mousedown x={x:.1} y={y:.1} click={} viewport={width:.0}x{height:.0}", event.click_count);
         }
 
-        // 关闭按钮和标题条上的“编辑”都在右上角自己处理点击。
-        if x > width - 30.0 && y < chrome::TITLEBAR_H + 2.0 {
-            self.drag_last = None;
-            return;
-        }
-        if self.mode == EditMode::View && x > width - 58.0 && y < chrome::TITLEBAR_H + 2.0 {
+        // 顶栏按钮/底部状态条由各自的子元素处理，不触发画布拖动。
+        if self.mode == EditMode::View
+            && self.chrome_visible
+            && (y < HEADER_H || y > height - FOOTER_H)
+        {
             self.drag_last = None;
             return;
         }
 
-        // Edit 态顶部 32px 是全局栏，按钮由子元素处理；不让它触发窗口拖动/缩放。
+        // Edit 态顶部 56px 是全局栏，按钮由子元素处理；不让它触发窗口拖动/缩放。
         if self.mode == EditMode::Edit && y < edit_mode::BAR_H {
             self.drag_last = None;
             self.on_edit_mouse_down(event, window, cx);
             return;
         }
 
-        // 四边/四角优先，其次是顶栏拖动。
+        // 四边/四角优先，其次是画布拖动。
         if let Some(edge) = chrome::edge_at(x, y, width, height) {
             self.drag_last = None;
             chrome::begin_resize(window, edge);
@@ -789,16 +804,6 @@ impl Viewer {
         if self.mode == EditMode::Edit {
             self.drag_last = None;
             self.on_edit_mouse_down(event, window, cx);
-            return;
-        }
-
-        if y < chrome::TITLEBAR_H {
-            self.drag_last = None;
-            if event.click_count == 2 {
-                chrome::toggle_maximize(window);
-            } else if event.click_count == 1 {
-                chrome::begin_drag(window);
-            }
             return;
         }
 
@@ -813,18 +818,21 @@ impl Viewer {
             return;
         }
         let now = (f32::from(event.position.x), f32::from(event.position.y));
+        if !self.chrome_visible {
+            self.chrome_visible = true;
+            self.chrome_anim_epoch = self.chrome_anim_epoch.wrapping_add(1);
+            cx.notify();
+        }
         let edge = chrome::edge_at(now.0, now.1, self.viewport.0, self.viewport.1);
-        let titlebar = now.1 < chrome::TITLEBAR_H;
-        if self.edge_hint != edge || self.titlebar_hovered != titlebar {
+        if self.edge_hint != edge {
             self.edge_hint = edge;
-            self.titlebar_hovered = titlebar;
             cx.notify();
         }
 
         let Some(last) = self.drag_last else {
             return;
         };
-        self.view = view::pan(self.image, self.viewport, self.view, (now.0 - last.0, now.1 - last.1));
+        self.view = view::pan(self.image, self.canvas_size(), self.view, (now.0 - last.0, now.1 - last.1));
         self.drag_last = Some(now);
         self.fit = false;
         cx.notify();
@@ -853,17 +861,51 @@ impl Viewer {
         let x = f32::from(event.position().x);
         let y = f32::from(event.position().y);
         // 顶栏和缩放区是窗口交互区，不触发图片的双击缩放。
-        if y < chrome::TITLEBAR_H || chrome::edge_at(x, y, self.viewport.0, self.viewport.1).is_some()
+        if self.chrome_visible
+            && (y < HEADER_H
+                || y > self.viewport.1 - FOOTER_H
+                || chrome::edge_at(x, y, self.viewport.0, self.viewport.1).is_some())
         {
             return;
         }
+        let canvas = self.canvas_size();
         if self.fit {
-            let cursor = (x, y);
-            self.view = view::zoom_at(self.image, self.viewport, self.view, cursor, 1.0);
+            let cursor = (x, y - self.canvas_top());
+            self.view = view::zoom_at(self.image, canvas, self.view, cursor, 1.0);
             self.fit = false;
         } else {
             self.fit = true;
         }
+        cx.notify();
+    }
+
+    /// View 态真正用来放图片的区域。上下栏是浮层，不再挤压图片，
+    /// 这样它们滑入滑出时画布不会跟着跳。
+    fn canvas_size(&self) -> (f32, f32) {
+        (
+            self.viewport.0.max(1.0),
+            self.viewport.1.max(1.0),
+        )
+    }
+
+    fn canvas_top(&self) -> f32 {
+        0.0
+    }
+
+    fn zoom_view(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let canvas = self.canvas_size();
+        let center = (canvas.0 / 2.0, canvas.1 / 2.0);
+        let target = self.view.scale * factor;
+        self.view = view::zoom_at(self.image, canvas, self.view, center, target);
+        self.fit = false;
+        cx.notify();
+    }
+
+    fn set_view_zoom(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let canvas = self.canvas_size();
+        let center = (canvas.0 / 2.0, canvas.1 / 2.0);
+        self.view = view::zoom_at(self.image, canvas, self.view, center, scale);
+        self.fit = false;
         cx.notify();
     }
 
@@ -877,7 +919,8 @@ impl Viewer {
             return;
         }
 
-        let center = (self.viewport.0 / 2.0, self.viewport.1 / 2.0);
+        let canvas = self.canvas_size();
+        let center = (canvas.0 / 2.0, canvas.1 / 2.0);
         if std::env::var_os("MIRA_DEBUG").is_some() {
             eprintln!(
                 "key={:?} index={} list={}",
@@ -894,13 +937,13 @@ impl Viewer {
             }
             "=" | "+" => {
                 let target = self.view.scale * 1.25;
-                self.view = view::zoom_at(self.image, self.viewport, self.view, center, target);
+                self.view = view::zoom_at(self.image, canvas, self.view, center, target);
                 self.fit = false;
                 cx.notify();
             }
             "-" | "_" => {
                 let target = self.view.scale / 1.25;
-                self.view = view::zoom_at(self.image, self.viewport, self.view, center, target);
+                self.view = view::zoom_at(self.image, canvas, self.view, center, target);
                 self.fit = false;
                 cx.notify();
             }
@@ -909,7 +952,7 @@ impl Viewer {
                 cx.notify();
             }
             "1" => {
-                self.view = view::zoom_at(self.image, self.viewport, self.view, center, 1.0);
+                self.view = view::zoom_at(self.image, canvas, self.view, center, 1.0);
                 self.fit = false;
                 cx.notify();
             }
@@ -954,11 +997,394 @@ impl Viewer {
     }
 }
 
+impl Viewer {
+    fn render_view_header(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let compact = self.viewport.0 < 620.0;
+        let edit = div()
+            .id("open-edit")
+            .h(px(30.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .bg(rgb(palette.accent))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::white())
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.opacity(0.9))
+            .child("编辑")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.enter_edit(window, cx);
+            }));
+
+        let rename = div()
+            .id("rename")
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
+            .child("重命名")
+            .on_click(cx.listener(|this, _, window, cx| this.begin_rename(window, cx)));
+
+        let delete = div()
+            .id("delete")
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.error_text, 0.10))
+                    .text_color(rgb(palette.error_text))
+            })
+            .child("删除")
+            .on_click(cx.listener(|this, _, window, cx| this.delete_current(window, cx)));
+
+        let locate = div()
+            .id("locate")
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
+            .child("打开位置")
+            .on_click(cx.listener(|this, _, _, cx| this.open_in_explorer(cx)));
+
+        let mut left = div().flex().items_center().gap(px(6.)).child(edit);
+        if !compact {
+            left = left
+                .child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)))
+                .child(rename)
+                .child(delete)
+                .child(locate);
+        }
+
+        let minimize = view_window_button(
+            "view-min",
+            "window-min",
+            false,
+            palette,
+            cx.listener(|_, _, window, _| chrome::minimize(window)),
+        );
+        let maximize = view_window_button(
+            "view-max",
+            if window.is_maximized() {
+                "window-restore"
+            } else {
+                "window-max"
+            },
+            false,
+            palette,
+            cx.listener(|_, _, window, _| chrome::toggle_maximize(window)),
+        );
+        let close = view_window_button(
+            "view-close",
+            "window-close",
+            true,
+            palette,
+            cx.listener(|this, _, window, cx| this.close_requested(window, cx)),
+        );
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(0.))
+            .child(minimize)
+            .child(maximize)
+            .child(close);
+
+        let title_width = (self.viewport.0 - 600.0).clamp(120.0, 360.0);
+        let title = div()
+            .id("view-title-drag")
+            .absolute()
+            .left(px((self.viewport.0 - title_width) / 2.0))
+            .top(px(0.))
+            .w(px(title_width))
+            .h(px(HEADER_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, event: &MouseDownEvent, window, _| {
+                if event.click_count == 2 {
+                    chrome::toggle_maximize(window);
+                } else {
+                    chrome::begin_drag(window);
+                }
+            }))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text))
+                    .child(self.title()),
+            );
+
+        let visible = self.chrome_visible;
+        let seen = self.chrome_anim_seen;
+        let epoch = self.chrome_anim_epoch;
+        let header = div()
+            .id("view-header")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(HEADER_H))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(palette.panel))
+            .child(left)
+            .child(title)
+            .child(right);
+        if seen {
+            header
+                .with_animation(
+                    ("view-header", epoch),
+                    Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let p = if visible { t } else { 1.0 - t };
+                        el.top(px(-HEADER_H * (1.0 - p))).opacity(p)
+                    },
+                )
+                .into_any_element()
+        } else {
+            header.top(px(-HEADER_H)).opacity(0.).into_any_element()
+        }
+    }
+
+    fn render_view_footer(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (width, height) = self
+            .info
+            .map(|info| (info.width, info.height))
+            .unwrap_or((self.image.0 as u32, self.image.1 as u32));
+        let size = std::fs::metadata(&self.path)
+            .ok()
+            .map(|metadata| edit_mode::format_size(metadata.len()))
+            .unwrap_or_default();
+        let page = format!("{} / {}", self.index + 1, self.list.len());
+        let meta = format!("{} × {}  ·  {}", width, height, size);
+
+        let prev = view_nav_button(
+            "view-prev",
+            "‹",
+            self.index > 0,
+            palette,
+            cx.listener(|this, _, _, cx| this.step(-1, cx)),
+        );
+        let next = view_nav_button(
+            "view-next",
+            "›",
+            self.index + 1 < self.list.len(),
+            palette,
+            cx.listener(|this, _, _, cx| this.step(1, cx)),
+        );
+        let nav = div()
+            .flex()
+            .items_center()
+            .h(px(26.))
+            .px(px(2.))
+            .rounded(px(6.))
+            .bg(edit_mode::tint(palette.panel_border, 0.35))
+            .child(prev)
+            .child(
+                div()
+                    .w(px(46.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.muted))
+                    .child(page),
+            )
+            .child(next);
+
+        let zoom_out = div()
+            .id("view-zoom-out")
+            .w(px(24.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_size(px(13.))
+            .text_color(rgb(palette.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(edit_mode::tint(palette.panel_border, 0.55)))
+            .child("−")
+            .on_click(cx.listener(|this, _, _, cx| this.zoom_view(1.0 / 1.25, cx)));
+        let zoom_in = div()
+            .id("view-zoom-in")
+            .w(px(24.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_size(px(13.))
+            .text_color(rgb(palette.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(edit_mode::tint(palette.panel_border, 0.55)))
+            .child("+")
+            .on_click(cx.listener(|this, _, _, cx| this.zoom_view(1.25, cx)));
+        let zoom_label = div()
+            .w(px(46.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.))
+            .text_color(rgb(palette.text))
+            .child(format!("{:.0}%", self.view.scale * 100.0));
+        let fit = div()
+            .id("view-fit")
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
+            .child("适应")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.fit = true;
+                cx.notify();
+            }));
+        let one = div()
+            .id("view-one")
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
+            .child("1:1")
+            .on_click(cx.listener(|this, _, _, cx| this.set_view_zoom(1.0, cx)));
+
+        let visible = self.chrome_visible;
+        let seen = self.chrome_anim_seen;
+        let epoch = self.chrome_anim_epoch;
+        let footer = div()
+            .absolute()
+            .bottom(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(FOOTER_H))
+            .pl(px(16.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(palette.panel))
+            .text_size(px(11.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .children((self.list.len() > 1).then_some(nav))
+                    .child(div().text_color(rgb(palette.muted)).child(meta)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(26.))
+                            .px(px(2.))
+                            .rounded(px(6.))
+                            .bg(edit_mode::tint(palette.panel_border, 0.35))
+                            .child(zoom_out)
+                            .child(zoom_label)
+                            .child(zoom_in),
+                    )
+                    .child(fit)
+                    .child(one),
+            );
+        if seen {
+            footer
+                .with_animation(
+                    ("view-footer", epoch),
+                    Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let p = if visible { t } else { 1.0 - t };
+                        el.bottom(px(-FOOTER_H * (1.0 - p))).opacity(p)
+                    },
+                )
+                .into_any_element()
+        } else {
+            footer
+                .bottom(px(-FOOTER_H))
+                .opacity(0.)
+                .into_any_element()
+        }
+    }
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_size = window.bounds().size;
         self.viewport = (f32::from(window_size.width), f32::from(window_size.height));
         let palette = Palette::for_window(window.appearance());
+        if self.mode == EditMode::View {
+            let hovered = window.is_window_hovered();
+            if self.chrome_visible != hovered {
+                self.chrome_visible = hovered;
+                self.chrome_anim_epoch = self.chrome_anim_epoch.wrapping_add(1);
+                if !hovered {
+                    self.edge_hint = None;
+                }
+            }
+            if self.chrome_visible {
+                self.chrome_anim_seen = true;
+            }
+        }
         let edge_opacity = if self.edge_hint.is_some() { 0.55 } else { 0.0 };
 
         if self.renaming.is_none() {
@@ -977,14 +1403,18 @@ impl Render for Viewer {
             return self.render_edit(window, cx, palette).into_any_element();
         }
 
+        let canvas_area = self.canvas_size();
         if self.fit {
-            self.view = view::fitted(self.image, self.viewport);
+            self.view = view::fitted_padded(self.image, canvas_area, view::FIT_PADDING);
         } else {
-            self.view = view::clamp(self.image, self.viewport, self.view);
+            self.view = view::clamp(self.image, canvas_area, self.view);
         }
 
         let image_bounds = Bounds {
-            origin: point(px(self.view.offset.0), px(self.view.offset.1)),
+            origin: point(
+                px(self.view.offset.0),
+                px(self.canvas_top() + self.view.offset.1),
+            ),
             size: size(
                 px(self.image.0 * self.view.scale),
                 px(self.image.1 * self.view.scale),
@@ -1000,14 +1430,13 @@ impl Render for Viewer {
             Status::Ready => None,
         };
 
-        let file_name = self.title();
-
         // 右侧索引条：鼠标进入窗口才出现（隐藏时不占点击区域）。
         // 样式参考 Hermes：只有一列短细线，没有底槽、没有阴影、没有胶囊。
         let window_hovered = window.is_window_hovered();
         let ticks = if self.list.len() > 1 && window_hovered {
             let total = self.list.len();
-            let max_lines = (((self.viewport.1 - 120.0) / 15.0) as usize).clamp(5, MAX_TICKS);
+            let max_lines = (((self.viewport.1 - HEADER_H - FOOTER_H - 40.0) / 15.0) as usize)
+                .clamp(5, MAX_TICKS);
             let start = if total <= max_lines {
                 0
             } else {
@@ -1020,30 +1449,71 @@ impl Render for Viewer {
             let mut lines = div().flex().flex_col().items_end().gap(px(5.5));
             for slot in start..end {
                 let selected = slot == self.index;
+                let group = format!("tick-group-{slot}");
+                let hover_group = group.clone();
+                let label_group = group.clone();
                 let bar = if selected {
                     div()
-                        .w(px(16.))
-                        .h(px(2.))
+                        .w(px(18.))
+                        .h(px(2.5))
                         .rounded_full()
                         .bg(rgb(palette.accent))
                         .into_any_element()
                 } else {
                     div()
-                        .id(("tick-bar", slot))
                         .w(px(9.))
                         .h(px(1.5))
                         .rounded_full()
                         .bg(palette.tick())
-                        .hover(|style| style.bg(palette.tick_hover()))
+                        .group_hover(hover_group, |style| {
+                            style
+                                .w(px(19.))
+                                .h(px(2.5))
+                                .bg(rgb(palette.accent))
+                        })
                         .into_any_element()
+                };
+                let name = self
+                    .list
+                    .get(slot)
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let label = if name.is_empty() {
+                    format!("{} / {}", slot + 1, total)
+                } else {
+                    format!("{} · {}", slot + 1, name)
                 };
                 lines = lines.child(
                     div()
                         .id(("tick", slot))
-                        .h(px(9.))
+                        .relative()
+                        .group(group)
+                        .w(px(30.))
+                        .h(px(10.))
                         .flex()
                         .items_center()
                         .justify_end()
+                        .cursor(CursorStyle::PointingHand)
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(22.))
+                                .top(px(-4.))
+                                .h(px(18.))
+                                .px(px(6.))
+                                .max_w(px(260.))
+                                .truncate()
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgb(palette.text))
+                                .text_size(px(10.))
+                                .text_color(rgb(palette.panel))
+                                .opacity(0.)
+                                .group_hover(label_group, |style| style.opacity(1.))
+                                .child(label),
+                        )
                         .child(bar)
                         .on_click(cx.listener(move |this, _, _, cx| this.show(slot, cx))),
                 );
@@ -1051,9 +1521,9 @@ impl Render for Viewer {
 
             let rail = div()
                 .absolute()
-                .right(px(7.))
-                .top(px(0.))
-                .bottom(px(0.))
+                .right(px(10.))
+                .top(px(HEADER_H))
+                .bottom(px(FOOTER_H))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -1074,7 +1544,7 @@ impl Render for Viewer {
         let rename_overlay = self.renaming.as_ref().map(|state| {
             div()
                 .absolute()
-                .bottom(px(34.))
+                .bottom(px(FOOTER_H + 12.))
                 .left(px(0.))
                 .right(px(0.))
                 .flex()
@@ -1111,7 +1581,7 @@ impl Render for Viewer {
         let toast = self.toast.clone().map(|message| {
             div()
                 .absolute()
-                .bottom(px(34.))
+                .bottom(px(FOOTER_H + 12.))
                 .left(px(0.))
                 .right(px(0.))
                 .flex()
@@ -1135,16 +1605,23 @@ impl Render for Viewer {
             .id("root")
             .relative()
             .size_full()
-            .bg(rgb(palette.bg))
+            .bg(rgb(palette.panel))
             .track_focus(&self.focus)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    let changed = this.titlebar_hovered || this.edge_hint.is_some();
-                    this.titlebar_hovered = false;
-                    this.edge_hint = None;
-                    if changed {
-                        cx.notify();
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                if this.mode != EditMode::View {
+                    return;
+                }
+                let inside = *hovered || window.is_window_hovered();
+                if this.chrome_visible != inside {
+                    this.chrome_visible = inside;
+                    this.chrome_anim_epoch = this.chrome_anim_epoch.wrapping_add(1);
+                    if !inside {
+                        this.edge_hint = None;
                     }
+                    cx.notify();
+                } else if !inside && this.edge_hint.is_some() {
+                    this.edge_hint = None;
+                    cx.notify();
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
@@ -1219,72 +1696,7 @@ impl Render for Viewer {
                     .bg(rgb(palette.faint))
                     .opacity(edge_opacity),
             )
-            // 顶部悬停标题条：平时完全隐藏；鼠标进入顶部 24px 才出现。
-            // 只放文件名，不放应用名；整条可拖动，关闭按钮仍在右上角。
-            .child(
-                div()
-                    .id("titlebar-hover")
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .h(px(chrome::TITLEBAR_H))
-                    .cursor(CursorStyle::OpenHand)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .left(px(0.))
-                            .right(px(0.))
-                            .h(px(chrome::TITLEBAR_H))
-                            .bg(rgb(palette.panel))
-                            .opacity(if self.titlebar_hovered { 0.94 } else { 0.0 })
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.))
-                                    .left(px(0.))
-                                    .right(px(0.))
-                                    .h(px(1.))
-                                    .bg(rgb(palette.panel_border)),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(10.))
-                                    .pr(px(34.))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(palette.muted))
-                                    .child(file_name.clone()),
-                            )
-                            .children(self.titlebar_hovered.then(|| {
-                                div()
-                                    .id("open-edit")
-                                    .absolute()
-                                    .right(px(27.))
-                                    .top(px(3.))
-                                    .h(px(18.))
-                                    .px(px(5.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(3.))
-                                    .text_size(px(10.))
-                                    .text_color(rgb(palette.muted))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .hover(|style| {
-                                        style
-                                            .bg(edit_mode::tint(palette.panel_border, 0.55))
-                                            .text_color(rgb(palette.text))
-                                    })
-                                    .child("编辑")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.enter_edit(window, cx);
-                                    }))
-                            })),
-                    ),
-            )
+            .child(self.render_view_header(palette, window, cx))
             // 八向缩放：透明命中区 + 原生 WM_NCLBUTTONDOWN，比系统的几像素边框好抓
             .child(
                 self.resize_zone("rz-top", CursorStyle::ResizeUpDown)
@@ -1358,55 +1770,82 @@ impl Render for Viewer {
                             .opacity(0.35),
                     ),
             )
-            // 关闭按钮：始终在右上角，悬停加深
-            .child(
-                div()
-                    .id("close")
-                    .absolute()
-                    .top(px(2.))
-                    .right(px(3.))
-                    .size(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(palette.close_face())
-                    .border_1()
-                    .border_color(palette.close_ring())
-                    .text_color(palette.close_ink())
-                    .text_size(px(13.))
-                    .cursor(CursorStyle::PointingHand)
-                    .opacity(if self.titlebar_hovered {
-                        0.95
-                    } else if palette.dark {
-                        0.35
-                    } else {
-                        0.62
-                    })
-                    .hover(move |style| {
-                        style
-                            .opacity(1.0)
-                            .bg(palette.close_face_hover())
-                    })
-                    .child("×")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_requested(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(8.))
-                    .left(px(12.))
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
-                    .opacity(if self.titlebar_hovered { 0.0 } else { 1.0 })
-                    .child(file_name),
-            )
+            .child(self.render_view_footer(palette, cx))
             .children(rename_overlay)
             .children(toast)
             .into_any_element()
     }
+}
+
+fn view_nav_button(
+    id: &'static str,
+    glyph: &'static str,
+    enabled: bool,
+    palette: Palette,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut button = div()
+        .id(id)
+        .w(px(22.))
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_size(px(14.))
+        .text_color(rgb(palette.muted));
+    if enabled {
+        button = button
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| {
+                style
+                    .bg(edit_mode::tint(palette.panel_border, 0.55))
+                    .text_color(rgb(palette.text))
+            })
+            .on_click(listener);
+    } else {
+        button = button.opacity(0.35);
+    }
+    button.child(glyph).into_any_element()
+}
+
+fn view_window_button(
+    id: &'static str,
+    icon: &'static str,
+    danger: bool,
+    palette: Palette,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let hover_bg = if danger {
+        gpui::Hsla::from(rgb(0xE5484D))
+    } else {
+        edit_mode::tint(palette.panel_border, 0.55)
+    };
+    let hover_fg = if danger {
+        gpui::white()
+    } else {
+        gpui::Hsla::from(rgb(palette.text))
+    };
+    div()
+        .id(id)
+        .group(id)
+        .w(px(40.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |style| style.bg(hover_bg))
+        .child(
+            svg()
+                .path(icons::icon_path(icon))
+                .size(px(14.))
+                .text_color(rgb(palette.muted))
+                .group_hover(id, move |style| style.text_color(hover_fg)),
+        )
+        .on_click(listener)
+        .into_any_element()
 }
 
 fn fitted_window_size(info: decode::ImageSize, display: (f32, f32)) -> (f32, f32) {
@@ -1669,7 +2108,9 @@ fn main() {
         });
     }
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(icons::Assets)
+        .run(move |cx: &mut App| {
         bench_mark(&BENCH_APP_MS);
         cx.bind_keys(text_input::bindings());
 
@@ -1767,6 +2208,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
+                chrome::round_corners(window);
                 if std::env::var_os("MIRA_DEBUG").is_some() {
                     eprintln!("opened bounds={:?} scale={:?}", window.bounds(), window.scale_factor());
                 }

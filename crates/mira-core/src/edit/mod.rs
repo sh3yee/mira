@@ -67,7 +67,16 @@ impl CropRect {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EditOp {
     Crop(CropRect),
+    /// 顺时针或逆时针旋转 90°。
+    Rotate90 { clockwise: bool },
+    FlipHorizontal,
+    FlipVertical,
+    /// 输出尺寸（像素）。不锁比例时允许非等比缩放。
+    Resize { width: u32, height: u32 },
 }
+
+/// 输出图允许的最大像素数，避免误输入把内存打爆。
+const MAX_OUTPUT_PIXELS: u64 = 100_000_000;
 
 impl EditOp {
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
@@ -85,6 +94,32 @@ impl EditOp {
                     )));
                 }
                 Ok(imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height).to_image())
+            }
+            EditOp::Rotate90 { clockwise } => Ok(if clockwise {
+                imageops::rotate90(image)
+            } else {
+                imageops::rotate270(image)
+            }),
+            EditOp::FlipHorizontal => Ok(imageops::flip_horizontal(image)),
+            EditOp::FlipVertical => Ok(imageops::flip_vertical(image)),
+            EditOp::Resize { width, height } => {
+                if width == 0 || height == 0 {
+                    return Err(Error::Edit("目标尺寸必须大于 0".to_owned()));
+                }
+                if u64::from(width) * u64::from(height) > MAX_OUTPUT_PIXELS {
+                    return Err(Error::Edit(format!(
+                        "目标尺寸过大：{}×{}，最多 {} 万像素",
+                        width,
+                        height,
+                        MAX_OUTPUT_PIXELS / 10_000
+                    )));
+                }
+                Ok(imageops::resize(
+                    image,
+                    width,
+                    height,
+                    imageops::FilterType::Lanczos3,
+                ))
             }
         }
     }
@@ -226,6 +261,62 @@ mod tests {
     fn from_f32_rounds_to_the_displayed_size() {
         let rect = CropRect::from_f32(10.4, 10.4, 100.2, 50.2, (400, 300)).unwrap();
         assert_eq!(rect, CropRect::new(10, 10, 100, 50).unwrap());
+    }
+
+    #[test]
+    fn resize_produces_the_requested_dimensions() {
+        let image = sample(8, 6);
+        let out = EditOp::Resize {
+            width: 4,
+            height: 3,
+        }
+        .apply(&image)
+        .unwrap();
+        assert_eq!((out.width(), out.height()), (4, 3));
+    }
+
+    #[test]
+    fn resize_rejects_zero_and_absurd_sizes() {
+        let image = sample(4, 4);
+        assert!(EditOp::Resize {
+            width: 0,
+            height: 4
+        }
+        .apply(&image)
+        .is_err());
+        assert!(EditOp::Resize {
+            width: 20_000,
+            height: 20_000
+        }
+        .apply(&image)
+        .is_err());
+    }
+
+    #[test]
+    fn rotate_and_flip_change_the_expected_pixels() {
+        let mut image = RgbaImage::new(2, 1);
+        image.put_pixel(0, 0, Rgba([10, 0, 0, 255]));
+        image.put_pixel(1, 0, Rgba([20, 0, 0, 255]));
+
+        let clockwise = EditOp::Rotate90 { clockwise: true }
+            .apply(&image)
+            .unwrap();
+        assert_eq!((clockwise.width(), clockwise.height()), (1, 2));
+        assert_eq!(clockwise.get_pixel(0, 0), image.get_pixel(0, 0));
+        assert_eq!(clockwise.get_pixel(0, 1), image.get_pixel(1, 0));
+
+        let counter = EditOp::Rotate90 { clockwise: false }
+            .apply(&image)
+            .unwrap();
+        assert_eq!(counter.get_pixel(0, 0), image.get_pixel(1, 0));
+        assert_eq!(counter.get_pixel(0, 1), image.get_pixel(0, 0));
+
+        let flipped = EditOp::FlipHorizontal.apply(&image).unwrap();
+        assert_eq!(flipped.get_pixel(0, 0), image.get_pixel(1, 0));
+        assert_eq!(flipped.get_pixel(1, 0), image.get_pixel(0, 0));
+
+        let vertical = EditOp::FlipVertical.apply(&clockwise).unwrap();
+        assert_eq!(vertical.get_pixel(0, 0), clockwise.get_pixel(0, 1));
     }
 
     #[test]

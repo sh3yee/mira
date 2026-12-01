@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "mira-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "gpui",
  "image",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "mira-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "fast_image_resize",
  "image",

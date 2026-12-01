@@ -36,6 +36,18 @@ pub fn fitted(image: (f32, f32), viewport: (f32, f32)) -> View {
     centered(fit_scale(image, viewport), image, viewport)
 }
 
+/// 适应窗口时四周留出的呼吸空间。
+pub const FIT_PADDING: f32 = 20.0;
+
+/// 适应窗口并居中（带四周留白）。
+pub fn fitted_padded(image: (f32, f32), viewport: (f32, f32), padding: f32) -> View {
+    let inner = (
+        (viewport.0 - padding * 2.0).max(1.0),
+        (viewport.1 - padding * 2.0).max(1.0),
+    );
+    centered(fit_scale(image, inner), image, viewport)
+}
+
 /// 钳制平移：图比视口大时边缘不许离开视口，图比视口小时居中。
 pub fn clamp(image: (f32, f32), viewport: (f32, f32), view: View) -> View {
     let width = image.0 * view.scale;

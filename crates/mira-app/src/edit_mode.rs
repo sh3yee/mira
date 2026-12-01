@@ -8,23 +8,30 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    AnyElement, App, Context, CursorStyle, Entity, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollDelta, ScrollWheelEvent, Window,
-    canvas, div, point, prelude::*, px, rgb, size,
+    canvas, div, point, prelude::*, px, rgb, size, svg,
 };
 use image::RgbaImage;
 use mira_core::edit::{CropRect, EditDoc, EditOp, export};
 use mira_core::{decode, fileops, resize, view};
 
+use crate::text_input::TextInput;
 use crate::theme::Palette;
-use crate::{Viewer, center_next_dialog, chrome};
+use crate::{Viewer, center_next_dialog, chrome, icons};
 
-pub(crate) const BAR_H: f32 = 32.0;
-pub(crate) const RAIL_W: f32 = 44.0;
-pub(crate) const INSPECTOR_W: f32 = 300.0;
-pub(crate) const STATUS_H: f32 = 24.0;
-/// 窗口窄于这个宽度时收起检查器，优先保住画布。
-const INSPECTOR_MIN_WINDOW: f32 = 760.0;
+pub(crate) const BAR_H: f32 = 42.0;
+/// 最右侧一级工具竖轨与 header 同厚，避免竖轨看起来比顶栏粗。
+pub(crate) const RAIL_W: f32 = BAR_H;
+/// 二级参数浮动卡的宽度。
+pub(crate) const INSPECTOR_W: f32 = 292.0;
+/// 底部状态栏与 header 同厚。
+pub(crate) const STATUS_H: f32 = BAR_H;
+const CARD_MARGIN: f32 = 8.0;
+/// 编辑态浮卡与缩放胶囊共用同一个底边距，避免贴底。
+const FLOATING_BOTTOM: f32 = 20.0;
+/// 窗口窄于这个宽度时收起右侧卡片，优先保住画布。
+const INSPECTOR_MIN_WINDOW: f32 = 680.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditMode {
@@ -63,16 +70,16 @@ pub(crate) const TOOLS: [EditTool; 8] = [
 ];
 
 impl EditTool {
-    pub(crate) fn glyph(self) -> &'static str {
+    pub(crate) fn icon(self) -> &'static str {
         match self {
-            EditTool::Crop => "裁",
-            EditTool::Rotate => "旋",
-            EditTool::Annotate => "注",
-            EditTool::Adjust => "调",
-            EditTool::Filter => "滤",
-            EditTool::Watermark => "水",
-            EditTool::Sticker => "素",
-            EditTool::Ai => "AI",
+            EditTool::Crop => "crop",
+            EditTool::Rotate => "rotate",
+            EditTool::Annotate => "annotate",
+            EditTool::Adjust => "adjust",
+            EditTool::Filter => "filter",
+            EditTool::Watermark => "watermark",
+            EditTool::Sticker => "sticker",
+            EditTool::Ai => "ai",
         }
     }
 
@@ -90,13 +97,13 @@ impl EditTool {
     }
 
     pub(crate) fn ready(self) -> bool {
-        matches!(self, EditTool::Crop)
+        matches!(self, EditTool::Crop | EditTool::Rotate)
     }
 
     fn roadmap(self) -> &'static str {
         match self {
             EditTool::Crop => "拖动框选裁剪区域，Enter 应用。",
-            EditTool::Rotate => "E1：90° 旋转、水平/垂直翻转、拉直。",
+            EditTool::Rotate => "90° 旋转、水平/垂直翻转、改尺寸。",
             EditTool::Annotate => "E2：文字、矩形、椭圆、箭头、画笔、序号。",
             EditTool::Adjust => "E3：亮度、对比度、饱和度、色温。",
             EditTool::Filter => "E3：滤镜预设与强度。",
@@ -161,6 +168,163 @@ impl CropRectF {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CropAspect {
+    Free,
+    Original,
+    Square,
+    FourThree,
+    ThreeTwo,
+    SixteenNine,
+}
+
+impl CropAspect {
+    pub(crate) const ALL: [CropAspect; 6] = [
+        CropAspect::Free,
+        CropAspect::Original,
+        CropAspect::Square,
+        CropAspect::FourThree,
+        CropAspect::ThreeTwo,
+        CropAspect::SixteenNine,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            CropAspect::Free => "自由",
+            CropAspect::Original => "原图",
+            CropAspect::Square => "1:1",
+            CropAspect::FourThree => "4:3",
+            CropAspect::ThreeTwo => "3:2",
+            CropAspect::SixteenNine => "16:9",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            CropAspect::Free => "crop-aspect-free",
+            CropAspect::Original => "crop-aspect-original",
+            CropAspect::Square => "crop-aspect-square",
+            CropAspect::FourThree => "crop-aspect-4-3",
+            CropAspect::ThreeTwo => "crop-aspect-3-2",
+            CropAspect::SixteenNine => "crop-aspect-16-9",
+        }
+    }
+
+    /// 返回“宽 / 高”；自由裁剪返回 None。
+    fn ratio(self, bounds: (f32, f32)) -> Option<f32> {
+        match self {
+            CropAspect::Free => None,
+            CropAspect::Original if bounds.0 > 0.0 && bounds.1 > 0.0 => Some(bounds.0 / bounds.1),
+            CropAspect::Original => Some(1.0),
+            CropAspect::Square => Some(1.0),
+            CropAspect::FourThree => Some(4.0 / 3.0),
+            CropAspect::ThreeTwo => Some(3.0 / 2.0),
+            CropAspect::SixteenNine => Some(16.0 / 9.0),
+        }
+    }
+}
+
+/// 在图像中央放一个 80% 大小的固定比例选框。
+fn centered_aspect_crop(bounds: (f32, f32), ratio: f32) -> CropRectF {
+    let mut width = bounds.0 * 0.8;
+    let mut height = width / ratio;
+    if height > bounds.1 * 0.8 {
+        height = bounds.1 * 0.8;
+        width = height * ratio;
+    }
+    CropRectF {
+        x: ((bounds.0 - width) / 2.0).max(0.0),
+        y: ((bounds.1 - height) / 2.0).max(0.0),
+        width: width.max(1.0).min(bounds.0.max(1.0)),
+        height: height.max(1.0).min(bounds.1.max(1.0)),
+    }
+}
+
+/// 保持中心点，把已有选框调成指定比例并夹回图像内。
+fn fit_crop_to_aspect(rect: CropRectF, ratio: f32, bounds: (f32, f32)) -> CropRectF {
+    let center = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    let mut width = rect.width.max(1.0);
+    let mut height = width / ratio;
+    if height > bounds.1 {
+        height = bounds.1;
+        width = height * ratio;
+    }
+    if width > bounds.0 {
+        width = bounds.0;
+        height = width / ratio;
+    }
+    width = width.clamp(1.0, bounds.0.max(1.0));
+    height = height.clamp(1.0, bounds.1.max(1.0));
+    CropRectF {
+        x: (center.0 - width / 2.0).clamp(0.0, (bounds.0 - width).max(0.0)),
+        y: (center.1 - height / 2.0).clamp(0.0, (bounds.1 - height).max(0.0)),
+        width,
+        height,
+    }
+}
+
+/// 从固定锚点拖出的、受比例约束的选框。
+fn aspect_rect_from_anchor(
+    anchor: (f32, f32),
+    current: (f32, f32),
+    ratio: f32,
+    bounds: (f32, f32),
+) -> CropRectF {
+    let dx = current.0 - anchor.0;
+    let dy = current.1 - anchor.1;
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let mut width = dx.abs();
+    let mut height = dy.abs();
+
+    if height <= f32::EPSILON || (width > f32::EPSILON && width / height >= ratio) {
+        height = width / ratio;
+    } else {
+        width = height * ratio;
+    }
+
+    let max_width = if sx > 0.0 {
+        bounds.0 - anchor.0
+    } else {
+        anchor.0
+    }
+    .max(0.0);
+    let max_height = if sy > 0.0 {
+        bounds.1 - anchor.1
+    } else {
+        anchor.1
+    }
+    .max(0.0);
+
+    if width > max_width {
+        width = max_width;
+        height = width / ratio;
+    }
+    if height > max_height {
+        height = max_height;
+        width = height * ratio;
+    }
+
+    CropRectF::from_edges(
+        anchor.0,
+        anchor.1,
+        anchor.0 + sx * width,
+        anchor.1 + sy * height,
+        bounds,
+    )
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ResizeField {
+    Width,
+    Height,
+}
+
+struct ResizeInput {
+    field: ResizeField,
+    input: Entity<TextInput>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DragKind {
     New,
     Move,
@@ -182,6 +346,11 @@ pub(crate) struct EditSession {
     tool: EditTool,
     crop: Option<CropRectF>,
     crop_drag: Option<CropDrag>,
+    crop_aspect: CropAspect,
+    resize_width: u32,
+    resize_height: u32,
+    resize_lock: bool,
+    resize_input: Option<ResizeInput>,
     texture: Option<Arc<RenderImage>>,
     texture_generation: u64,
     view: view::View,
@@ -191,11 +360,18 @@ pub(crate) struct EditSession {
 
 impl EditSession {
     fn new(source: RgbaImage) -> Self {
+        let width = source.width();
+        let height = source.height();
         Self {
             doc: EditDoc::new(source),
             tool: EditTool::Crop,
             crop: None,
             crop_drag: None,
+            crop_aspect: CropAspect::Free,
+            resize_width: width,
+            resize_height: height,
+            resize_lock: true,
+            resize_input: None,
             texture: None,
             texture_generation: 0,
             view: view::View {
@@ -209,6 +385,46 @@ impl EditSession {
 
     fn dimensions(&self) -> (f32, f32) {
         (self.doc.width() as f32, self.doc.height() as f32)
+    }
+
+    fn sync_resize_fields(&mut self) {
+        self.resize_width = self.doc.width();
+        self.resize_height = self.doc.height();
+    }
+
+    fn set_resize_value(&mut self, field: ResizeField, value: u32) {
+        let value = value.max(1);
+        let (width, height) = self.doc.dimensions();
+        match field {
+            ResizeField::Width => {
+                self.resize_width = value;
+                if self.resize_lock && width > 0 {
+                    self.resize_height =
+                        ((u128::from(value) * u128::from(height) + u128::from(width) / 2)
+                            / u128::from(width))
+                        .max(1)
+                        .min(u128::from(u32::MAX)) as u32;
+                }
+            }
+            ResizeField::Height => {
+                self.resize_height = value;
+                if self.resize_lock && height > 0 {
+                    self.resize_width =
+                        ((u128::from(value) * u128::from(width) + u128::from(height) / 2)
+                            / u128::from(height))
+                        .max(1)
+                        .min(u128::from(u32::MAX)) as u32;
+                }
+            }
+        }
+    }
+
+    fn resize_target(&self) -> (u32, u32) {
+        (self.resize_width, self.resize_height)
+    }
+
+    fn resize_is_changed(&self) -> bool {
+        (self.resize_width, self.resize_height) != self.doc.dimensions()
     }
 }
 
@@ -285,8 +501,9 @@ impl Viewer {
         self.editor = None;
         self.edit_loading = true;
         self.edit_error = None;
+        self.chrome_visible = true;
+        self.chrome_anim_epoch = self.chrome_anim_epoch.wrapping_add(1);
         self.edit_restore = Some((self.view, self.fit));
-        self.titlebar_hovered = false;
         self.edge_hint = None;
         self.drag_last = None;
         self.toast = None;
@@ -305,7 +522,15 @@ impl Viewer {
                 viewer.edit_loading = false;
                 match decoded {
                     Ok(rgba) => {
-                        viewer.editor = Some(EditSession::new(rgba));
+                        let mut editor = EditSession::new(rgba);
+                        let bounds = editor.dimensions();
+                        editor.crop = Some(CropRectF {
+                            x: 0.0,
+                            y: 0.0,
+                            width: bounds.0.max(1.0),
+                            height: bounds.1.max(1.0),
+                        });
+                        viewer.editor = Some(editor);
                         viewer.refresh_edit_texture(cx);
                     }
                     Err(error) => {
@@ -365,12 +590,12 @@ impl Viewer {
 
     fn edit_canvas_size(&self) -> (f32, f32) {
         let inspector = if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-            INSPECTOR_W
+            RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
         } else {
             0.0
         };
         (
-            (self.viewport.0 - RAIL_W - inspector).max(1.0),
+            (self.viewport.0 - inspector).max(1.0),
             (self.viewport.1 - BAR_H - STATUS_H).max(1.0),
         )
     }
@@ -382,7 +607,7 @@ impl Viewer {
         };
         let image = (editor.doc.width() as f32, editor.doc.height() as f32);
         editor.view = if editor.fit {
-            view::fitted(image, canvas)
+            view::fitted_padded(image, canvas, view::FIT_PADDING)
         } else {
             view::clamp(image, canvas, editor.view)
         };
@@ -393,7 +618,7 @@ impl Viewer {
         let (canvas_w, canvas_h) = self.edit_canvas_size();
         let image = editor.dimensions();
         Some(EditGeom {
-            canvas_x: RAIL_W,
+            canvas_x: 0.0,
             canvas_y: BAR_H,
             canvas_w,
             canvas_h,
@@ -416,6 +641,15 @@ impl Viewer {
             editor.tool = tool;
             editor.crop = None;
             editor.crop_drag = None;
+        }
+        if tool == EditTool::Crop && editor.crop.is_none() {
+            let bounds = editor.dimensions();
+            editor.crop = Some(CropRectF {
+                x: 0.0,
+                y: 0.0,
+                width: bounds.0.max(1.0),
+                height: bounds.1.max(1.0),
+            });
         }
         cx.notify();
     }
@@ -449,7 +683,9 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.resize_input = None;
                 editor.fit = true;
+                editor.sync_resize_fields();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => {
@@ -457,6 +693,129 @@ impl Viewer {
             }
         }
         cx.notify();
+    }
+
+    fn apply_edit_op(&mut self, op: EditOp, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        match editor.doc.apply(op) {
+            Ok(()) => {
+                editor.crop = None;
+                editor.crop_drag = None;
+                editor.resize_input = None;
+                editor.fit = true;
+                editor.sync_resize_fields();
+                self.refresh_edit_texture(cx);
+            }
+            Err(error) => self.toast = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn rotate_edit(&mut self, clockwise: bool, cx: &mut Context<Self>) {
+        self.apply_edit_op(EditOp::Rotate90 { clockwise }, cx);
+    }
+
+    fn flip_edit(&mut self, horizontal: bool, cx: &mut Context<Self>) {
+        self.apply_edit_op(
+            if horizontal {
+                EditOp::FlipHorizontal
+            } else {
+                EditOp::FlipVertical
+            },
+            cx,
+        );
+    }
+
+    fn set_crop_aspect(&mut self, aspect: CropAspect, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.crop_aspect = aspect;
+        let bounds = editor.dimensions();
+        if let Some(ratio) = aspect.ratio(bounds) {
+            let rect = editor
+                .crop
+                .map(|rect| fit_crop_to_aspect(rect, ratio, bounds))
+                .unwrap_or_else(|| centered_aspect_crop(bounds, ratio));
+            editor.crop = Some(rect);
+            editor.crop_drag = None;
+        }
+        cx.notify();
+    }
+
+    fn begin_resize_input(
+        &mut self,
+        field: ResizeField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_resize_input(None, cx);
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if editor.resize_input.as_ref().map(|state| state.field) == Some(field) {
+            return;
+        }
+        let value = match field {
+            ResizeField::Width => editor.resize_width,
+            ResizeField::Height => editor.resize_height,
+        }
+        .to_string();
+        let color = Hsla::from(rgb(Palette::for_window(window.appearance()).text));
+        let input = cx.new(|cx| TextInput::new(value, color, cx));
+        window.focus(&input.read(cx).focus_handle());
+        if let Some(editor) = self.editor.as_mut() {
+            editor.resize_input = Some(ResizeInput { field, input });
+        }
+        cx.notify();
+    }
+
+    fn commit_resize_input(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(state) = editor.resize_input.take() else {
+            return;
+        };
+        let text = state.input.read(cx).text().trim().to_owned();
+        match text.parse::<u32>() {
+            Ok(value) if (1..=100_000).contains(&value) => {
+                editor.set_resize_value(state.field, value);
+            }
+            _ => {
+                self.toast = Some("请输入 1–100000 之间的整数".to_owned());
+            }
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn cancel_resize_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.resize_input.take().is_some() {
+            window.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    fn apply_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_resize_input(Some(window), cx);
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if !editor.resize_is_changed() {
+            self.toast = Some("尺寸未变化".to_owned());
+            cx.notify();
+            return;
+        }
+        let (width, height) = editor.resize_target();
+        self.apply_edit_op(EditOp::Resize { width, height }, cx);
     }
 
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
@@ -467,7 +826,9 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.resize_input = None;
                 editor.fit = true;
+                editor.sync_resize_fields();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => self.toast = Some(error.to_string()),
@@ -483,7 +844,9 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.resize_input = None;
                 editor.fit = true;
+                editor.sync_resize_fields();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => self.toast = Some(error.to_string()),
@@ -509,7 +872,6 @@ impl Viewer {
         if dirty {
             if self.edit_exit_prompt.is_none() {
                 self.edit_exit_prompt = Some(intent);
-                self.titlebar_hovered = false;
                 cx.notify();
             }
             return false;
@@ -567,7 +929,6 @@ impl Viewer {
         self.edit_error = None;
         self.drag_last = None;
         self.edge_hint = None;
-        self.titlebar_hovered = false;
 
         if reload {
             self.edit_restore = None;
@@ -748,7 +1109,13 @@ impl Viewer {
                     editor.doc.height() as f32,
                 );
                 let next = match drag.kind {
-                    DragKind::New => CropRectF::from_points(drag.anchor, current, bounds),
+                    DragKind::New => {
+                        if let Some(ratio) = editor.crop_aspect.ratio(bounds) {
+                            aspect_rect_from_anchor(drag.anchor, current, ratio, bounds)
+                        } else {
+                            CropRectF::from_points(drag.anchor, current, bounds)
+                        }
+                    }
                     DragKind::Move => {
                         let base = drag.base.unwrap_or(CropRectF {
                             x: 0.0,
@@ -772,28 +1139,40 @@ impl Viewer {
                             width: bounds.0,
                             height: bounds.1,
                         });
-                        let (mut left, mut top, mut right, mut bottom) =
-                            (base.x, base.y, base.right(), base.bottom());
-                        match handle {
-                            DragKind::Nw => {
-                                left = current.0;
-                                top = current.1;
+                        if let Some(ratio) = editor.crop_aspect.ratio(bounds) {
+                            // 角柄拖动时，固定对角，比例从对角向拖动点展开。
+                            let anchor = match handle {
+                                DragKind::Nw => (base.right(), base.bottom()),
+                                DragKind::Ne => (base.x, base.bottom()),
+                                DragKind::Sw => (base.right(), base.y),
+                                DragKind::Se => (base.x, base.y),
+                                _ => (base.x, base.y),
+                            };
+                            aspect_rect_from_anchor(anchor, current, ratio, bounds)
+                        } else {
+                            let (mut left, mut top, mut right, mut bottom) =
+                                (base.x, base.y, base.right(), base.bottom());
+                            match handle {
+                                DragKind::Nw => {
+                                    left = current.0;
+                                    top = current.1;
+                                }
+                                DragKind::Ne => {
+                                    right = current.0;
+                                    top = current.1;
+                                }
+                                DragKind::Sw => {
+                                    left = current.0;
+                                    bottom = current.1;
+                                }
+                                DragKind::Se => {
+                                    right = current.0;
+                                    bottom = current.1;
+                                }
+                                _ => {}
                             }
-                            DragKind::Ne => {
-                                right = current.0;
-                                top = current.1;
-                            }
-                            DragKind::Sw => {
-                                left = current.0;
-                                bottom = current.1;
-                            }
-                            DragKind::Se => {
-                                right = current.0;
-                                bottom = current.1;
-                            }
-                            _ => {}
+                            CropRectF::from_edges(left, top, right, bottom, bounds)
                         }
-                        CropRectF::from_edges(left, top, right, bottom, bounds)
                     }
                 };
                 editor.crop = Some(next);
@@ -889,6 +1268,19 @@ impl Viewer {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_exit_prompt(cx),
                 "enter" => self.confirm_exit_save(window, cx),
+                _ => {}
+            }
+            return;
+        }
+        if self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.resize_input.as_ref())
+            .is_some()
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => self.cancel_resize_input(window, cx),
+                "enter" => self.commit_resize_input(Some(window), cx),
                 _ => {}
             }
             return;
@@ -1010,13 +1402,9 @@ impl Viewer {
             .bg(rgb(palette.bg))
             .track_focus(&self.focus)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    let changed = this.titlebar_hovered || this.edge_hint.is_some();
-                    this.titlebar_hovered = false;
+                if !*hovered && this.edge_hint.is_some() {
                     this.edge_hint = None;
-                    if changed {
-                        cx.notify();
-                    }
+                    cx.notify();
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
@@ -1029,9 +1417,9 @@ impl Viewer {
             .children(crop_layer)
             .children(self.render_edit_loading(palette))
             .child(self.render_edit_rail(palette, cx))
-            .child(self.render_edit_inspector(palette, cx))
             .child(self.render_edit_global_bar(palette, window, cx))
             .child(self.render_edit_status_bar(palette, cx))
+            .child(self.render_edit_tools_card(palette, cx))
             .children(self.render_edit_toast(palette))
             .child(
                 self.resize_zone("edit-rz-top", CursorStyle::ResizeUpDown)
@@ -1118,7 +1506,7 @@ impl Viewer {
         let Some(editor) = self.editor.as_ref() else {
             return div()
                 .absolute()
-                .left(px(RAIL_W))
+                .left(px(0.))
                 .top(px(BAR_H))
                 .w(px(canvas_w))
                 .h(px(canvas_h))
@@ -1128,13 +1516,10 @@ impl Viewer {
 
         let image = editor.dimensions();
         let view = editor.view;
-        // `window.paint_image` 使用窗口坐标；画布层本身从 (RAIL_W, BAR_H) 开始，
-        // 直接把 view.offset 当成窗口坐标会把图往左上画进左轨并被裁掉。
+        // `window.paint_image` 使用窗口坐标；画布层从窗口左边 (0, BAR_H) 开始，
+        // 所以图片原点直接用 view.offset。
         let bounds = gpui::Bounds {
-            origin: point(
-                px(RAIL_W + view.offset.0),
-                px(BAR_H + view.offset.1),
-            ),
+            origin: point(px(view.offset.0), px(BAR_H + view.offset.1)),
             size: size(px(image.0 * view.scale), px(image.1 * view.scale)),
         };
         let paint: Option<(Arc<RenderImage>, gpui::Bounds<Pixels>)> =
@@ -1142,7 +1527,7 @@ impl Viewer {
 
         let mut layer = div()
             .absolute()
-            .left(px(RAIL_W))
+            .left(px(0.))
             .top(px(BAR_H))
             .w(px(canvas_w))
             .h(px(canvas_h))
@@ -1198,10 +1583,10 @@ impl Viewer {
         Some(
             div()
                 .absolute()
-                .left(px(RAIL_W))
+                .left(px(0.))
                 .top(px(BAR_H))
                 .right(px(if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-                    INSPECTOR_W
+                    RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
                 } else {
                     0.0
                 }))
@@ -1216,79 +1601,82 @@ impl Viewer {
         )
     }
 
+    /// 最右侧一级工具竖轨：单列图标，和 WPS 编辑态一致。
     fn render_edit_rail(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.viewport.0 < INSPECTOR_MIN_WINDOW {
+            return div().into_any_element();
+        }
         let active = self
             .editor
             .as_ref()
             .map(|editor| editor.tool)
             .unwrap_or(EditTool::Crop);
+        let ready_editor = self.editor.is_some();
+
         let mut rail = div()
             .absolute()
-            .left(px(0.))
+            .right(px(0.))
             .top(px(BAR_H))
             .bottom(px(STATUS_H))
             .w(px(RAIL_W))
-            .bg(rgb(palette.panel))
-            .border_r_1()
-            .border_color(rgb(palette.panel_border))
+            .bg(rgb(palette.bg))
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(6.))
+            .pt(px(10.))
             .gap(px(2.));
-
-        for (index, tool) in TOOLS.into_iter().enumerate() {
+        for tool in TOOLS {
+            let index = TOOLS
+                .iter()
+                .position(|candidate| *candidate == tool)
+                .unwrap_or(0);
             let is_active = tool == active;
-            let ready = tool.ready() && self.editor.is_some();
+            let ready = tool.ready() && ready_editor;
+            let icon_color = if is_active {
+                0xFFFFFF
+            } else if ready {
+                palette.text
+            } else {
+                palette.faint
+            };
             let mut item = div()
-                .id(("edit-tool", index))
-                .relative()
-                .h(px(40.))
-                .w_full()
+                .id(("edit-rail", index))
+                .w(px(32.))
+                .h(px(32.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(if tool == EditTool::Ai { 11. } else { 14. }))
-                .text_color(if is_active {
-                    rgb(palette.accent)
-                } else if ready {
-                    rgb(palette.text)
-                } else {
-                    rgb(palette.faint)
-                })
-                .opacity(if ready || is_active || !palette.dark {
-                    1.0
-                } else {
-                    0.42
-                })
+                .rounded(px(8.))
                 .cursor(if ready {
                     CursorStyle::PointingHand
                 } else {
                     CursorStyle::Arrow
                 })
-                .child(tool.glyph());
-            if is_active {
-                item = item.bg(tint(palette.accent, 0.13)).child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(2.))
-                        .bg(rgb(palette.accent)),
+                .child(
+                    svg()
+                        .path(icons::icon_path(tool.icon()))
+                        .size(px(21.))
+                        .text_color(rgb(icon_color)),
                 );
+            if is_active {
+                item = item.bg(rgb(0x4A5058));
             } else if ready {
-                item = item.hover(|style| style.bg(tint(palette.panel_border, 0.45)));
+                item = item.hover(|style| style.bg(tint(palette.text, 0.08)));
+            } else {
+                item = item.opacity(0.38);
             }
             if ready {
-                item = item.on_click(cx.listener(move |this, _, _, cx| this.select_tool(tool, cx)));
+                item = item.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_tool(tool, cx);
+                }));
             }
             rail = rail.child(item);
         }
         rail.into_any_element()
     }
 
-    fn render_edit_inspector(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// 二级参数浮动卡：浮在画布上、紧贴一级竖轨左侧。
+    fn render_edit_tools_card(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         if self.viewport.0 < INSPECTOR_MIN_WINDOW {
             return div().into_any_element();
         }
@@ -1297,6 +1685,58 @@ impl Viewer {
             .as_ref()
             .map(|editor| editor.tool)
             .unwrap_or(EditTool::Crop);
+        let max_h = (self.viewport.1 - BAR_H - CARD_MARGIN - FLOATING_BOTTOM).max(220.0);
+
+        div()
+            .absolute()
+            .right(px(RAIL_W + CARD_MARGIN))
+            .top(px(BAR_H + CARD_MARGIN))
+            .w(px(INSPECTOR_W))
+            .h(px(max_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(palette.panel))
+            .rounded_tl(px(12.))
+            .rounded_tr(px(12.))
+            .border_1()
+            .border_color(rgb(palette.panel_border))
+            .overflow_hidden()
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(tool.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(palette.faint))
+                            .child("参数"),
+                    ),
+            )
+            .child(div().mx(px(12.)).h(px(1.)).bg(rgb(palette.panel_border)))
+            .child(self.render_edit_inspector_body(palette, cx))
+            .into_any_element()
+    }
+
+    fn render_edit_inspector_body(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tool = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.tool)
+            .unwrap_or(EditTool::Crop);
+        if tool == EditTool::Rotate {
+            return self.render_rotate_inspector_content(palette, cx);
+        }
         let crop = self.editor.as_ref().and_then(|editor| editor.crop);
         let dimensions = self
             .editor
@@ -1304,10 +1744,64 @@ impl Viewer {
             .map(EditSession::dimensions)
             .unwrap_or((0.0, 0.0));
 
-        let mut body = div().flex().flex_col().gap(px(10.)).p(px(14.));
+        let mut body = div().flex().flex_col().gap(px(12.)).p(px(16.));
+        let active_aspect = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.crop_aspect)
+            .unwrap_or(CropAspect::Free);
         body = body.child(
             div()
-                .text_size(px(10.))
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.muted))
+                .child("比例"),
+        );
+        for row in CropAspect::ALL.chunks(3) {
+            let mut line = div().flex().gap(px(6.));
+            for &aspect in row {
+                let active = aspect == active_aspect;
+                let mut chip = div()
+                    .id(aspect.id())
+                    .flex_1()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if active {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(11.))
+                    .text_color(rgb(if active {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(aspect.label());
+                if !active {
+                    chip = chip.hover(|style| style.bg(tint(palette.panel_border, 0.5)));
+                }
+                line = line.child(chip.on_click(
+                    cx.listener(move |this, _, _, cx| this.set_crop_aspect(aspect, cx)),
+                ));
+            }
+            body = body.child(line);
+        }
+        body = body.child(div().h(px(1.)).w_full().bg(rgb(palette.panel_border)).my(px(2.)));
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(palette.muted))
                 .child("裁剪区域"),
         );
@@ -1329,16 +1823,18 @@ impl Viewer {
             );
         }
 
-        let can_apply = crop.is_some();
+        let can_apply = crop
+            .map(|rect| !rect.is_full((dimensions.0 as f32, dimensions.1 as f32)))
+            .unwrap_or(false);
         let mut actions = div().flex().gap(px(8.)).mt(px(4.));
         let reset = div()
             .id("edit-crop-reset")
             .flex_1()
-            .h(px(30.))
+            .h(px(34.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(6.))
             .border_1()
             .border_color(rgb(palette.panel_border))
             .text_size(px(11.))
@@ -1352,7 +1848,13 @@ impl Viewer {
             .child("重置")
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(editor) = this.editor.as_mut() {
-                    editor.crop = None;
+                    let bounds = editor.dimensions();
+                    editor.crop = Some(CropRectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: bounds.0.max(1.0),
+                        height: bounds.1.max(1.0),
+                    });
                     editor.crop_drag = None;
                 }
                 cx.notify();
@@ -1370,11 +1872,11 @@ impl Viewer {
         let apply = div()
             .id("edit-crop-apply")
             .flex_1()
-            .h(px(30.))
+            .h(px(34.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(6.))
             .bg(apply_bg)
             .text_size(px(11.))
             .text_color(apply_text)
@@ -1386,50 +1888,228 @@ impl Viewer {
             .child("应用裁剪")
             .on_click(cx.listener(|this, _, _, cx| this.apply_crop(cx)));
         actions = actions.child(reset).child(apply);
-        body = body.child(actions);
-
-        body = body.child(
+        let footer = if tool.ready() {
             div()
-                .text_size(px(10.))
-                .text_color(rgb(palette.faint))
-                .child(if tool.ready() {
-                    "Enter 应用 · Esc 取消选区"
-                } else {
-                    tool.roadmap()
-                }),
-        );
+                .px(px(14.))
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(rgb(palette.panel_border))
+                .child(actions)
+        } else {
+            div()
+        };
         if !tool.ready() {
             body = body.child(
                 div()
                     .text_size(px(10.))
                     .text_color(rgb(palette.faint))
-                    .child(format!("当前 {}×{}，先完成裁剪与保存链路。", dimensions.0 as u32, dimensions.1 as u32)),
+                    .child(format!(
+                        "{}（当前 {}×{}）",
+                        tool.roadmap(),
+                        dimensions.0 as u32,
+                        dimensions.1 as u32
+                    )),
             );
         }
 
         div()
-            .absolute()
-            .right(px(0.))
-            .top(px(BAR_H))
-            .bottom(px(STATUS_H))
-            .w(px(INSPECTOR_W))
-            .bg(rgb(palette.panel))
-            .border_l_1()
-            .border_color(rgb(palette.panel_border))
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .h(px(32.))
-                    .px(px(14.))
                     .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(rgb(palette.panel_border))
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.text))
-                    .child(tool.label()),
+                    .flex_col()
+                    .child(body),
             )
-            .child(body)
+            .child(footer)
             .into_any_element()
+    }
+
+    fn render_rotate_inspector_content(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let dimensions = editor.doc.dimensions();
+        let active_field = editor.resize_input.as_ref().map(|state| state.field);
+        let can_resize = editor.resize_is_changed();
+
+        let rotate_buttons = div()
+            .flex()
+            .gap(px(6.))
+            .child(edit_action_button(
+                "edit-rotate-left",
+                "rotate-left",
+                "左转 90°",
+                true,
+                palette,
+                cx.listener(|this, _, _, cx| this.rotate_edit(false, cx)),
+            ))
+            .child(edit_action_button(
+                "edit-rotate-right",
+                "rotate",
+                "右转 90°",
+                true,
+                palette,
+                cx.listener(|this, _, _, cx| this.rotate_edit(true, cx)),
+            ));
+        let flip_buttons = div()
+            .flex()
+            .gap(px(6.))
+            .child(edit_action_button(
+                "edit-flip-h",
+                "flip-h",
+                "水平翻转",
+                true,
+                palette,
+                cx.listener(|this, _, _, cx| this.flip_edit(true, cx)),
+            ))
+            .child(edit_action_button(
+                "edit-flip-v",
+                "flip-v",
+                "垂直翻转",
+                true,
+                palette,
+                cx.listener(|this, _, _, cx| this.flip_edit(false, cx)),
+            ));
+
+        let mut body = div().flex().flex_col().gap(px(10.)).p(px(14.));
+        body = body
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(palette.muted))
+                    .child("旋转与翻转"),
+            )
+            .child(rotate_buttons)
+            .child(flip_buttons)
+            .child(div().h(px(1.)).bg(rgb(palette.panel_border)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(palette.muted))
+                    .child("输出尺寸"),
+            )
+            .child(dimension_row(
+                "宽",
+                editor.resize_width,
+                active_field == Some(ResizeField::Width),
+                editor.resize_input.as_ref().map(|state| state.input.clone()),
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.begin_resize_input(ResizeField::Width, window, cx);
+                }),
+            ))
+            .child(dimension_row(
+                "高",
+                editor.resize_height,
+                active_field == Some(ResizeField::Height),
+                editor.resize_input.as_ref().map(|state| state.input.clone()),
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.begin_resize_input(ResizeField::Height, window, cx);
+                }),
+            ));
+
+        let lock = editor.resize_lock;
+        let mut lock_row = div()
+            .id("edit-resize-lock")
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(editor) = this.editor.as_mut() {
+                    editor.resize_lock = !editor.resize_lock;
+                    if editor.resize_lock {
+                        let width = editor.resize_width;
+                        editor.set_resize_value(ResizeField::Width, width);
+                    }
+                }
+                cx.notify();
+            }));
+        lock_row = lock_row.child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if lock {
+                    Hsla::from(rgb(palette.accent))
+                } else {
+                    Hsla::from(rgb(palette.panel_border))
+                })
+                .bg(if lock {
+                    tint(palette.accent, 0.14)
+                } else {
+                    Hsla::from(rgb(palette.panel))
+                })
+                .text_size(px(9.))
+                .text_color(rgb(palette.accent))
+                .child(if lock { "✓" } else { "" }),
+        );
+        lock_row = lock_row.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(if lock { palette.text } else { palette.muted }))
+                .child("锁定比例"),
+        );
+        body = body.child(lock_row);
+
+        let apply_bg = if can_resize {
+            Hsla::from(rgb(palette.accent))
+        } else {
+            tint(palette.panel_border, 0.55)
+        };
+        let apply_text = if can_resize {
+            gpui::white()
+        } else {
+            Hsla::from(rgb(palette.faint))
+        };
+        let apply = div()
+            .id("edit-resize-apply")
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .bg(apply_bg)
+            .text_size(px(11.))
+            .text_color(apply_text)
+            .cursor(if can_resize {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Arrow
+            })
+            .child("应用尺寸")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.apply_resize(window, cx);
+            }));
+        body = body.child(apply);
+
+        body = body.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(palette.faint))
+                .child(format!(
+                    "当前 {}×{} · 旋转/翻转立即生效",
+                    dimensions.0, dimensions.1
+                )),
+        );
+
+        body.into_any_element()
     }
 
     fn render_edit_global_bar(
@@ -1456,171 +2136,262 @@ impl Viewer {
 
         let back = div()
             .id("edit-back")
-            .w(px(24.))
-            .h(px(24.))
+            .w(px(30.))
+            .h(px(30.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
-            .text_size(px(17.))
-            .text_color(rgb(palette.text))
+            .rounded(px(6.))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
-            .child("‹")
+            .child(
+                svg()
+                    .path(icons::icon_path("back"))
+                    .size(px(18.))
+                    .text_color(rgb(palette.text)),
+            )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.request_exit_edit(ExitIntent::Edit, window, cx);
             }));
 
+        let save = div()
+            .id("edit-save")
+            .h(px(30.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .bg(rgb(palette.accent))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::white())
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.opacity(0.9))
+            .child("保存")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.save_editor(false, cx);
+            }));
+
         let undo = bar_icon(
             "edit-undo",
-            "↶",
+            "undo",
             can_undo,
             palette,
             cx.listener(|this, _, _, cx| this.undo_edit(cx)),
         );
         let redo = bar_icon(
             "edit-redo",
-            "↷",
+            "redo",
             can_redo,
             palette,
             cx.listener(|this, _, _, cx| this.redo_edit(cx)),
         );
-        let save = div()
-            .id("edit-save")
-            .h(px(22.))
-            .px(px(8.))
+        let save_as = div()
+            .id("edit-save-as")
+            .h(px(30.))
+            .px(px(12.))
             .flex()
             .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .text_size(px(11.))
-            .text_color(rgb(palette.accent))
-            .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
-            .child("保存")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.save_editor(false, cx);
-            }));
-        let close = div()
-            .id("edit-close")
-            .w(px(20.))
-            .h(px(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(palette.close_face())
+            .rounded(px(6.))
             .border_1()
-            .border_color(palette.close_ring())
-            .text_color(palette.close_ink())
-            .text_size(px(13.))
+            .border_color(rgb(palette.panel_border))
+            .text_size(px(12.))
+            .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
-            .opacity(if palette.dark { 0.35 } else { 0.7 })
-            .hover(move |style| {
+            .hover(|style| {
                 style
-                    .opacity(1.0)
-                    .bg(palette.close_face_hover())
+                    .bg(tint(palette.panel_border, 0.35))
+                    .border_color(rgb(palette.muted))
             })
-            .child("×")
-            .on_click(cx.listener(|this, _, window, cx| this.close_requested(window, cx)));
+            .child("另存为")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.save_editor(true, cx);
+            }));
+
+        let minimize = window_button(
+            "edit-min",
+            "window-min",
+            false,
+            palette,
+            cx.listener(|_, _, window, _| chrome::minimize(window)),
+        );
+        let maximize = window_button(
+            "edit-max",
+            if window.is_maximized() {
+                "window-restore"
+            } else {
+                "window-max"
+            },
+            false,
+            palette,
+            cx.listener(|_, _, window, _| chrome::toggle_maximize(window)),
+        );
+        let close = window_button(
+            "edit-close",
+            "window-close",
+            true,
+            palette,
+            cx.listener(|this, _, window, cx| this.close_requested(window, cx)),
+        );
 
         let left = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .child(back)
+            .child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)))
+            .child(save)
+            .child(save_as)
+            .child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)))
+            .child(undo)
+            .child(redo);
+
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(0.))
+            .child(minimize)
+            .child(maximize)
+            .child(close);
+
+        let title_width = (self.viewport.0 - 620.0).clamp(120.0, 320.0);
+        let title = div()
+            .absolute()
+            .left(px((self.viewport.0 - title_width) / 2.0))
+            .top(px(0.))
+            .w(px(title_width))
+            .h(px(BAR_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, event: &MouseDownEvent, window, _| {
+                if event.click_count == 2 {
+                    chrome::toggle_maximize(window);
+                } else {
+                    chrome::begin_drag(window);
+                }
+            }))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.text))
+                    .max_w(px(420.))
                     .truncate()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text))
                     .child(self.title()),
             )
             .children(dirty.then(|| {
                 div()
-                    .w(px(5.))
-                    .h(px(5.))
+                    .w(px(6.))
+                    .h(px(6.))
                     .rounded_full()
                     .bg(rgb(palette.accent))
             }));
-        let right = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(undo)
-            .child(redo)
-            .child(save)
-            .child(close);
 
-        let _ = window;
         div()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .right(px(0.))
             .h(px(BAR_H))
-            .px(px(4.))
+            .pl(px(16.))
             .flex()
             .items_center()
             .justify_between()
-            .bg(rgb(palette.panel))
-            .border_b_1()
-            .border_color(rgb(palette.panel_border))
+            .bg(rgb(palette.bg))
             .child(left)
+            .child(title)
             .child(right)
             .into_any_element()
     }
 
     fn render_edit_status_bar(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (width, height) = self
-            .editor
-            .as_ref()
-            .map(EditSession::dimensions)
-            .or_else(|| self.info.map(|info| (info.width as f32, info.height as f32)))
-            .unwrap_or((0.0, 0.0));
         let scale = self
             .editor
             .as_ref()
             .map(|editor| editor.view.scale)
             .unwrap_or(1.0);
-        let size = std::fs::metadata(&self.path)
-            .ok()
-            .map(|metadata| format_size(metadata.len()))
-            .unwrap_or_default();
-        let text = format!(
-            "{}×{} · {:.0}% · {}",
-            width as u32,
-            height as u32,
-            scale * 100.0,
-            size
-        );
 
-        let fit = div()
-            .id("edit-fit")
-            .px(px(6.))
-            .h(px(18.))
+        let zoom_out = div()
+            .id("edit-zoom-out")
+            .w(px(24.))
+            .h(px(24.))
             .flex()
             .items_center()
-            .rounded(px(3.))
-            .text_size(px(10.))
+            .justify_center()
+            .rounded(px(4.))
+            .text_size(px(13.))
+            .text_color(rgb(palette.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
+            .child("−")
+            .on_click(cx.listener(|this, _, _, cx| this.zoom_edit(1.0 / 1.25, cx)));
+        let zoom_in = div()
+            .id("edit-zoom-in")
+            .w(px(24.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_size(px(13.))
+            .text_color(rgb(palette.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
+            .child("+")
+            .on_click(cx.listener(|this, _, _, cx| this.zoom_edit(1.25, cx)));
+        let zoom_label = div()
+            .w(px(46.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.))
+            .text_color(rgb(palette.text))
+            .child(format!("{:.0}%", scale * 100.0));
+        let fit = div()
+            .id("edit-fit")
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_size(px(11.))
             .text_color(rgb(palette.muted))
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+            .hover(|style| {
+                style
+                    .bg(tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
             .child("适应")
             .on_click(cx.listener(|this, _, _, cx| this.fit_edit(cx)));
         let one = div()
             .id("edit-one")
-            .px(px(6.))
-            .h(px(18.))
+            .px(px(8.))
+            .h(px(24.))
             .flex()
             .items_center()
-            .rounded(px(3.))
-            .text_size(px(10.))
+            .rounded(px(4.))
+            .text_size(px(11.))
             .text_color(rgb(palette.muted))
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+            .hover(|style| {
+                style
+                    .bg(tint(palette.panel_border, 0.5))
+                    .text_color(rgb(palette.text))
+            })
             .child("1:1")
             .on_click(cx.listener(|this, _, _, cx| this.set_edit_zoom(1.0, cx)));
+
+        let right_inset = if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
+            RAIL_W + INSPECTOR_W + CARD_MARGIN
+        } else {
+            0.0
+        };
 
         div()
             .absolute()
@@ -1628,17 +2399,42 @@ impl Viewer {
             .left(px(0.))
             .right(px(0.))
             .h(px(STATUS_H))
-            .px(px(10.))
             .flex()
             .items_center()
-            .justify_between()
-            .bg(rgb(palette.panel))
-            .border_t_1()
-            .border_color(rgb(palette.panel_border))
-            .text_size(px(10.))
-            .text_color(rgb(palette.faint))
-            .child(text)
-            .child(div().flex().items_center().gap(px(4.)).child(fit).child(one))
+            .bg(rgb(palette.bg))
+            .text_size(px(11.))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(right_inset + 12.0))
+                    .bottom(px(FLOATING_BOTTOM))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .h(px(30.))
+                            .px(px(4.))
+                            .rounded(px(15.))
+                            .bg(rgb(palette.panel))
+                            .border_1()
+                            .border_color(rgb(palette.panel_border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(26.))
+                                    .child(zoom_out)
+                                    .child(zoom_label)
+                                    .child(zoom_in),
+                            )
+                            .child(fit)
+                            .child(one),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1763,9 +2559,9 @@ impl Viewer {
             div()
                 .absolute()
                 .bottom(px(STATUS_H + 10.))
-                .left(px(RAIL_W))
+                .left(px(0.))
                 .right(px(if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-                    INSPECTOR_W
+                    RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
                 } else {
                     0.0
                 }))
@@ -1862,7 +2658,7 @@ impl Viewer {
             .w(px(sel_w + 2.0))
             .h(px(sel_h + 2.0))
             .border_1()
-            .border_color(gpui::black().opacity(0.65));
+            .border_color(gpui::black().opacity(0.8));
         let border = div()
             .absolute()
             .left(px(sel_x))
@@ -1887,7 +2683,7 @@ impl Viewer {
                         .top(px(top))
                         .w(px(width))
                         .h(px(height))
-                        .bg(gpui::white().opacity(0.28)),
+                        .bg(gpui::white().opacity(0.34)),
                 );
             }
         }
@@ -1901,14 +2697,14 @@ impl Viewer {
             overlay = overlay.child(
                 div()
                     .absolute()
-                    .left(px(x - 3.5))
-                    .top(px(y - 3.5))
-                    .w(px(7.))
-                    .h(px(7.))
-                    .rounded(px(1.))
+                    .left(px(x - 4.5))
+                    .top(px(y - 4.5))
+                    .w(px(9.))
+                    .h(px(9.))
+                    .rounded(px(2.))
                     .bg(gpui::white())
                     .border_1()
-                    .border_color(gpui::black().opacity(0.35)),
+                    .border_color(gpui::black().opacity(0.45)),
             );
         }
 
@@ -1956,6 +2752,137 @@ fn crop_handle_at(crop: CropRectF, point: (f32, f32), geom: EditGeom) -> Option<
     None
 }
 
+fn dimension_row(
+    label: &'static str,
+    value: u32,
+    active: bool,
+    input: Option<Entity<TextInput>>,
+    palette: Palette,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let field: AnyElement = if active {
+        if let Some(input) = input {
+            div()
+                .flex_1()
+                .h(px(30.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(palette.accent))
+                .bg(rgb(palette.bg))
+                .child(input)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(palette.panel_border))
+                .text_size(px(11.))
+                .text_color(rgb(palette.text))
+                .child(value.to_string())
+                .into_any_element()
+        }
+    } else {
+        div()
+            .id(if label == "宽" {
+                "edit-resize-width"
+            } else {
+                "edit-resize-height"
+            })
+            .flex_1()
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(palette.panel_border))
+            .bg(rgb(palette.bg))
+            .text_size(px(11.))
+            .text_color(rgb(palette.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.border_color(rgb(palette.accent)))
+            .child(value.to_string())
+            .on_click(listener)
+            .into_any_element()
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .w(px(20.))
+                .text_size(px(10.))
+                .text_color(rgb(palette.muted))
+                .child(label),
+        )
+        .child(field)
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(palette.faint))
+                .child("px"),
+        )
+        .into_any_element()
+}
+
+fn edit_action_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: Palette,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut button = div()
+        .id(id)
+        .flex_1()
+        .h(px(34.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(palette.panel_border))
+        .bg(tint(palette.panel_border, 0.18))
+        .text_size(px(11.))
+        .text_color(rgb(if enabled { palette.text } else { palette.faint }))
+        .cursor(if enabled {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::Arrow
+        })
+        .child(
+            svg()
+                .path(icons::icon_path(icon))
+                .size(px(14.))
+                .text_color(rgb(if enabled { palette.accent } else { palette.faint })),
+        )
+        .child(label);
+    if enabled {
+        button = button
+            .hover(|style| {
+                style
+                    .border_color(rgb(palette.accent))
+                    .bg(tint(palette.accent, 0.10))
+            })
+            .on_click(listener);
+    } else {
+        button = button.opacity(0.55);
+    }
+    button.into_any_element()
+}
+
 pub(crate) fn tint(color: u32, factor: f32) -> Hsla {
     Hsla::from(rgb(color)).opacity(factor)
 }
@@ -1971,35 +2898,78 @@ fn info_row(label: &'static str, value: &str, palette: Palette) -> AnyElement {
         .into_any_element()
 }
 
+fn window_button(
+    id: &'static str,
+    icon: &'static str,
+    danger: bool,
+    palette: Palette,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let hover_bg = if danger {
+        Hsla::from(rgb(0xE5484D))
+    } else {
+        tint(palette.panel_border, 0.55)
+    };
+    let hover_fg = if danger {
+        gpui::white()
+    } else {
+        Hsla::from(rgb(palette.text))
+    };
+    div()
+        .id(id)
+        .group(id)
+        .w(px(42.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |style| style.bg(hover_bg))
+        .child(
+            svg()
+                .path(icons::icon_path(icon))
+                .size(px(14.))
+                .text_color(rgb(palette.muted))
+                .group_hover(id, move |style| style.text_color(hover_fg)),
+        )
+        .on_click(listener)
+        .into_any_element()
+}
+
 fn bar_icon(
     id: &'static str,
-    glyph: &'static str,
+    icon: &'static str,
     enabled: bool,
     palette: Palette,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let mut button = div()
         .id(id)
-        .w(px(24.))
-        .h(px(24.))
+        .w(px(30.))
+        .h(px(30.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
-        .text_size(px(15.))
-        .text_color(rgb(palette.text))
+        .rounded(px(6.))
         .opacity(if enabled { 1.0 } else { 0.3 })
         .cursor(if enabled {
             CursorStyle::PointingHand
         } else {
             CursorStyle::Arrow
-        });
+        })
+        .child(
+            svg()
+                .path(icons::icon_path(icon))
+                .size(px(17.))
+                .text_color(rgb(palette.text)),
+        );
     if enabled {
         button = button
             .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
             .on_click(listener);
     }
-    button.child(glyph).into_any_element()
+    button.into_any_element()
 }
 
 fn pick_save_path(current: &PathBuf) -> Option<PathBuf> {
@@ -2028,8 +2998,8 @@ fn pick_save_path(current: &PathBuf) -> Option<PathBuf> {
     Some(path)
 }
 
-fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "K", "M", "G"];
+pub(crate) fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
@@ -2037,8 +3007,8 @@ fn format_size(bytes: u64) -> String {
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes}B")
+        format!("{bytes} B")
     } else {
-        format!("{value:.2}{}", UNITS[unit])
+        format!("{value:.2} {}", UNITS[unit])
     }
 }

@@ -1,9 +1,9 @@
-//! 配色：跟随 Windows 的亮/暗外观。
+//! 配色：默认 WPS 式浅色，可用 `MIRA_THEME=dark|system` 覆盖。
 //!
-//! 看图器的画面主体是照片本身，外围的窗口底色、文件名、索引线、重命名面板
-//! 都要跟着系统走，否则亮色系统下会突然出现一块深色板。
+//! 看图器的画面主体是照片本身，外围 chrome 越安静越好；WPS 看图为白底，
+//! 所以默认不跟随系统深色，避免深色系统下一打开就变成另一套观感。
 
-use gpui::{Hsla, WindowAppearance, black, rgb, white};
+use gpui::{Hsla, WindowAppearance, black, white};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -28,29 +28,30 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg: 0x141414,
-    text: 0xE8E8E8,
-    muted: 0x8A8A8A,
-    faint: 0x6E6E6E,
-    accent: 0x7CB2FF,
-    panel: 0x1E1E1E,
-    panel_border: 0x3A3A3A,
-    error_text: 0xFF6B6B,
-    toast_bg: 0x2A1515,
-    toast_border: 0x5A2A2A,
-    toast_text: 0xFF8A8A,
+    bg: 0x17181B,
+    text: 0xE8EAED,
+    muted: 0x9AA0A6,
+    faint: 0x7A8087,
+    accent: 0x5B8DFF,
+    panel: 0x1F2125,
+    panel_border: 0x34373D,
+    error_text: 0xFF7B72,
+    toast_bg: 0x2B1D1D,
+    toast_border: 0x5A2E2E,
+    toast_text: 0xFF9A90,
     dark: true,
 };
 
 pub const LIGHT: Palette = Palette {
-    bg: 0xF4F4F6,
-    text: 0x1C1C1E,
-    muted: 0x5A5A5F,
-    faint: 0x6E6E73,
-    accent: 0x2F6FE0,
+    // WPS 看图基线：灰壳 + 白色浮层 + #2B6CFF 主色。
+    bg: 0xF2F4F5,
+    text: 0x1F2329,
+    muted: 0x646A73,
+    faint: 0x8F959E,
+    accent: 0x2B6CFF,
     panel: 0xFFFFFF,
-    panel_border: 0xD2D2D8,
-    error_text: 0xB52B2B,
+    panel_border: 0xE5E7EB,
+    error_text: 0xC0392B,
     toast_bg: 0xFDECEC,
     toast_border: 0xF0B8B8,
     toast_text: 0xA32828,
@@ -59,11 +60,11 @@ pub const LIGHT: Palette = Palette {
 
 impl Palette {
     pub fn for_window(appearance: WindowAppearance) -> Self {
-        // 内部调试用：MIRA_THEME=light|dark 可强制配色，方便截图核对
         match std::env::var("MIRA_THEME").as_deref() {
             Ok("light") => return LIGHT,
             Ok("dark") => return DARK,
-            _ => {}
+            Ok("system") => {}
+            _ => return LIGHT,
         }
         match appearance {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => DARK,
@@ -77,47 +78,6 @@ impl Palette {
             white().opacity(0.62)
         } else {
             black().opacity(0.55)
-        }
-    }
-
-    pub fn tick_hover(&self) -> Hsla {
-        if self.dark {
-            white()
-        } else {
-            black().opacity(0.85)
-        }
-    }
-
-    /// 悬浮关闭按钮：深色是黑底白叉，浅色是白底深叉 + 细描边。
-    pub fn close_face(&self) -> Hsla {
-        if self.dark {
-            black().opacity(0.45)
-        } else {
-            white().opacity(0.92)
-        }
-    }
-
-    pub fn close_face_hover(&self) -> Hsla {
-        if self.dark {
-            black().opacity(0.75)
-        } else {
-            white()
-        }
-    }
-
-    pub fn close_ink(&self) -> Hsla {
-        if self.dark {
-            white()
-        } else {
-            Hsla::from(rgb(self.text))
-        }
-    }
-
-    pub fn close_ring(&self) -> Hsla {
-        if self.dark {
-            black().opacity(0.0)
-        } else {
-            Hsla::from(rgb(self.panel_border))
         }
     }
 }

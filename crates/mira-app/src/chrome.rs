@@ -5,8 +5,6 @@
 //! 也没有实现。这里直接用 Win32 的 `WM_NCLBUTTONDOWN` 走系统原生的移动/缩放回路，
 //! 既保留无边框外观，又拿到系统的吸附、双击最大化和边缘缩放行为。
 
-/// 顶部可拖动条的高度。只在鼠标进入顶部时浮现。
-pub const TITLEBAR_H: f32 = 24.0;
 /// 边缘缩放的命中宽度。
 pub const EDGE: f32 = 10.0;
 /// 右下角缩放手柄的尺寸。
@@ -105,6 +103,52 @@ pub fn begin_drag(window: &gpui::Window) {
     #[cfg(target_os = "windows")]
     unsafe {
         send(window, 0x0002); // HTCAPTION
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// 最小化窗口。
+pub fn minimize(window: &gpui::Window) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        ShowWindow(win32.hwnd.get() as _, SW_MINIMIZE);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// 让 Win11 给无边框窗口圆角；旧系统上失败就保持直角。
+pub fn round_corners(window: &gpui::Window) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let preference: u32 = DWMWCP_ROUND as u32;
+        let _ = DwmSetWindowAttribute(
+            win32.hwnd.get() as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &preference as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
     #[cfg(not(target_os = "windows"))]
     let _ = window;
