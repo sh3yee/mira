@@ -348,6 +348,61 @@ fn aspect_rect_from_anchor(
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ResizeUnit {
+    Px,
+    Cm,
+    Mm,
+    In,
+}
+
+impl ResizeUnit {
+    const ALL: [ResizeUnit; 4] = [
+        ResizeUnit::Px,
+        ResizeUnit::Cm,
+        ResizeUnit::Mm,
+        ResizeUnit::In,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ResizeUnit::Px => "px",
+            ResizeUnit::Cm => "cm",
+            ResizeUnit::Mm => "mm",
+            ResizeUnit::In => "in",
+        }
+    }
+
+    /// 96 DPI 下的每单位像素数。
+    fn factor(self) -> f32 {
+        match self {
+            ResizeUnit::Px => 1.0,
+            ResizeUnit::Cm => 96.0 / 2.54,
+            ResizeUnit::Mm => 96.0 / 25.4,
+            ResizeUnit::In => 96.0,
+        }
+    }
+
+    fn format(self, pixels: u32) -> String {
+        match self {
+            ResizeUnit::Px => pixels.to_string(),
+            _ => format!("{:.1}", pixels as f32 / self.factor()),
+        }
+    }
+
+    fn parse(self, text: &str) -> Option<u32> {
+        let value = text.trim().parse::<f32>().ok()?;
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let pixels = (value * self.factor()).round();
+        if !(1.0..=100_000.0).contains(&pixels) {
+            return None;
+        }
+        Some(pixels as u32)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ResizeField {
     Width,
     Height,
@@ -386,6 +441,7 @@ pub(crate) struct EditSession {
     straighten_input: Option<Entity<TextInput>>,
     resize_width: u32,
     resize_height: u32,
+    resize_unit: ResizeUnit,
     resize_lock: bool,
     resize_input: Option<ResizeInput>,
     texture: Option<Arc<RenderImage>>,
@@ -410,6 +466,7 @@ impl EditSession {
             straighten_input: None,
             resize_width: width,
             resize_height: height,
+            resize_unit: ResizeUnit::Px,
             resize_lock: true,
             resize_input: None,
             texture: None,
@@ -923,8 +980,8 @@ impl Viewer {
         let value = match field {
             ResizeField::Width => editor.resize_width,
             ResizeField::Height => editor.resize_height,
-        }
-        .to_string();
+        };
+        let value = editor.resize_unit.format(value);
         let color = Hsla::from(rgb(Palette::for_window(window.appearance()).text));
         let input = cx.new(|cx| TextInput::new(value, color, cx));
         window.focus(&input.read(cx).focus_handle());
@@ -942,12 +999,10 @@ impl Viewer {
             return;
         };
         let text = state.input.read(cx).text().trim().to_owned();
-        match text.parse::<u32>() {
-            Ok(value) if (1..=100_000).contains(&value) => {
-                editor.set_resize_value(state.field, value);
-            }
-            _ => {
-                self.toast = Some("请输入 1–100000 之间的整数".to_owned());
+        match editor.resize_unit.parse(&text) {
+            Some(value) => editor.set_resize_value(state.field, value),
+            None => {
+                self.toast = Some("请输入有效的尺寸".to_owned());
             }
         }
         if let Some(window) = window {
@@ -964,6 +1019,15 @@ impl Viewer {
             window.focus(&self.focus);
             cx.notify();
         }
+    }
+
+    fn set_resize_unit(&mut self, unit: ResizeUnit, cx: &mut Context<Self>) {
+        self.commit_resize_input(None, cx);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.resize_unit = unit;
+            editor.resize_input = None;
+        }
+        cx.notify();
     }
 
     fn set_resize_preset(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
@@ -2229,11 +2293,13 @@ impl Viewer {
         );
         if resize_open {
             body = body
+                .child(self.render_resize_units(palette, cx))
                 .child(dimension_row(
                     "宽",
                     editor.resize_width,
                     active_field == Some(ResizeField::Width),
                     editor.resize_input.as_ref().map(|state| state.input.clone()),
+                    editor.resize_unit,
                     palette,
                     cx.listener(|this, _, window, cx| {
                         this.begin_resize_input(ResizeField::Width, window, cx);
@@ -2244,6 +2310,7 @@ impl Viewer {
                     editor.resize_height,
                     active_field == Some(ResizeField::Height),
                     editor.resize_input.as_ref().map(|state| state.input.clone()),
+                    editor.resize_unit,
                     palette,
                     cx.listener(|this, _, window, cx| {
                         this.begin_resize_input(ResizeField::Height, window, cx);
@@ -2458,6 +2525,61 @@ impl Viewer {
                     .on_click(cx.listener(|this, _, _, cx| this.apply_straighten(cx))),
             )
             .into_any_element()
+    }
+
+    fn render_resize_units(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let current = editor.resize_unit;
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(28.))
+                    .text_size(px(10.))
+                    .text_color(rgb(palette.muted))
+                    .child("单位"),
+            );
+        for unit in ResizeUnit::ALL {
+            let active = unit == current;
+            row = row.child(
+                div()
+                    .id(unit.label())
+                    .flex_1()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if active {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(10.))
+                    .text_color(rgb(if active { palette.accent } else { palette.muted }))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+                    .child(unit.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_resize_unit(unit, cx);
+                    })),
+            );
+        }
+        row.into_any_element()
     }
 
     fn render_resize_presets(
@@ -3309,9 +3431,11 @@ fn dimension_row(
     value: u32,
     active: bool,
     input: Option<Entity<TextInput>>,
+    unit: ResizeUnit,
     palette: Palette,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let display = unit.format(value);
     let field: AnyElement = if active {
         if let Some(input) = input {
             div()
@@ -3338,7 +3462,7 @@ fn dimension_row(
                 .border_color(rgb(palette.panel_border))
                 .text_size(px(11.))
                 .text_color(rgb(palette.text))
-                .child(value.to_string())
+                .child(display.clone())
                 .into_any_element()
         }
     } else {
@@ -3361,7 +3485,7 @@ fn dimension_row(
             .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.border_color(rgb(palette.accent)))
-            .child(value.to_string())
+            .child(display)
             .on_click(listener)
             .into_any_element()
     };
@@ -3382,7 +3506,7 @@ fn dimension_row(
             div()
                 .text_size(px(10.))
                 .text_color(rgb(palette.faint))
-                .child("px"),
+                .child(unit.label()),
         )
         .into_any_element()
 }
@@ -3547,5 +3671,27 @@ pub(crate) fn format_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResizeUnit;
+
+    #[test]
+    fn resize_unit_formats_pixels_in_the_selected_unit() {
+        assert_eq!(ResizeUnit::Px.format(3840), "3840");
+        assert_eq!(ResizeUnit::Cm.format(3840), "101.6");
+        assert_eq!(ResizeUnit::Mm.format(3840), "1016.0");
+        assert_eq!(ResizeUnit::In.format(3840), "40.0");
+    }
+
+    #[test]
+    fn resize_unit_parses_back_to_pixels() {
+        assert_eq!(ResizeUnit::Px.parse("3840"), Some(3840));
+        assert_eq!(ResizeUnit::Cm.parse("101.6"), Some(3840));
+        assert_eq!(ResizeUnit::In.parse("40"), Some(3840));
+        assert_eq!(ResizeUnit::Mm.parse("0"), None);
+        assert_eq!(ResizeUnit::Px.parse("abc"), None);
     }
 }
