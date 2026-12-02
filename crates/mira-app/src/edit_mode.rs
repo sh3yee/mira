@@ -514,6 +514,10 @@ fn annotation_color(color: [u8; 4]) -> Hsla {
     Hsla::from(gpui::rgba(u32::from_be_bytes(color)))
 }
 
+fn with_alpha(color: [u8; 4], alpha: u8) -> [u8; 4] {
+    [color[0], color[1], color[2], alpha]
+}
+
 /// 载入系统里的中文字体，供标注/水印把文字真正画进图像。
 fn load_ui_font() -> Option<Arc<Vec<u8>>> {
     for path in [
@@ -768,11 +772,15 @@ pub(crate) struct EditSession {
     annotate_shape: AnnotationShape,
     annotate_color: [u8; 4],
     annotate_thickness: u32,
+    annotate_fill: bool,
+    annotate_dashed: bool,
     text_size: u32,
     text_bold: bool,
     annotate_rect: Option<CropRectF>,
     annotate_drag: Option<(f32, f32)>,
     annotate_points: Vec<(f32, f32)>,
+    /// 当前选中的标注对象（历史操作下标）；属性条改动会回写到它。
+    selected_annotation: Option<usize>,
     text_edit: Option<TextEdit>,
     font: Option<Arc<Vec<u8>>>,
     mosaic_size: u32,
@@ -906,9 +914,12 @@ impl EditSession {
             text_size: 32,
             text_bold: false,
             annotate_thickness: 16,
+            annotate_fill: false,
+            annotate_dashed: false,
             annotate_rect: None,
             annotate_drag: None,
             annotate_points: Vec::new(),
+            selected_annotation: None,
             text_edit: None,
             font: load_ui_font(),
             mosaic_size: 20,
@@ -1051,6 +1062,96 @@ impl EditGeom {
             self.image_x() + point.0 * self.scale,
             self.image_y() + point.1 * self.scale,
         )
+    }
+}
+
+/// 标注对象在图片坐标系里的包围盒 (x, y, w, h)。
+fn annotation_bounds(op: &EditOp) -> Option<(f32, f32, f32, f32)> {
+    match op {
+        EditOp::AnnotateShape { rect, .. } => Some((
+            rect.x as f32,
+            rect.y as f32,
+            rect.width as f32,
+            rect.height as f32,
+        )),
+        EditOp::AnnotateStroke { points, thickness, .. } => {
+            let (first_x, first_y) = *points.first()?;
+            let mut left = first_x as f32;
+            let mut top = first_y as f32;
+            let mut right = left;
+            let mut bottom = top;
+            for (x, y) in points {
+                left = left.min(*x as f32);
+                top = top.min(*y as f32);
+                right = right.max(*x as f32);
+                bottom = bottom.max(*y as f32);
+            }
+            let pad = *thickness as f32 * 0.5;
+            Some((left - pad, top - pad, right - left + pad * 2.0, bottom - top + pad * 2.0))
+        }
+        EditOp::Text {
+            text, x, y, size, ..
+        } => {
+            let width = text
+                .chars()
+                .map(|c| if c.is_ascii() { 0.58 } else { 1.0 })
+                .sum::<f32>()
+                * *size as f32;
+            Some((*x as f32, *y as f32, width.max(4.0), *size as f32 * 1.25))
+        }
+        _ => None,
+    }
+}
+
+/// 点到线段的距离，手绘标注按笔画命中。
+fn point_segment_distance(p: (f32, f32), a: (u32, u32), b: (u32, u32)) -> f32 {
+    let (px, py) = p;
+    let (ax, ay) = (a.0 as f32, a.1 as f32);
+    let (bx, by) = (b.0 as f32, b.1 as f32);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f32::EPSILON {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+/// 命中已有标注。容差按屏幕像素换算，缩放后手感一致。
+fn annotation_hit(op: &EditOp, point: (f32, f32), tolerance: f32) -> bool {
+    match op {
+        EditOp::AnnotateStroke { points, thickness, .. } => {
+            let reach = *thickness as f32 * 0.5 + tolerance;
+            points.windows(2).any(|pair| {
+                point_segment_distance(point, pair[0], pair[1]) <= reach
+            }) || (points.len() == 1 && {
+                let p = points[0];
+                ((point.0 - p.0 as f32).powi(2) + (point.1 - p.1 as f32).powi(2)).sqrt() <= reach
+            })
+        }
+        _ => {
+            let Some((x, y, w, h)) = annotation_bounds(op) else {
+                return false;
+            };
+            let px = point.0;
+            let py = point.1;
+            let inside = px >= x - tolerance
+                && py >= y - tolerance
+                && px <= x + w + tolerance
+                && py <= y + h + tolerance;
+            if !inside {
+                return false;
+            }
+            // 小对象（点类图标、文字）整块可点；大形状只认边框，避免挡住内部继续作画。
+            if w <= 80.0 && h <= 80.0 || matches!(op, EditOp::Text { .. }) {
+                return true;
+            }
+            let inner = 8.0 + tolerance;
+            !(px > x + inner && py > y + inner && px < x + w - inner && py < y + h - inner)
+        }
     }
 }
 
@@ -1218,6 +1319,7 @@ impl Viewer {
             editor.annotate_rect = None;
             editor.annotate_drag = None;
             editor.annotate_points.clear();
+            editor.selected_annotation = None;
             editor.mosaic_rect = None;
             editor.mosaic_drag = None;
             editor.mosaic_points.clear();
@@ -1286,6 +1388,10 @@ impl Viewer {
 
     fn apply_edit_op(&mut self, op: EditOp, cx: &mut Context<Self>) {
         self.rotate_free_op_index = None;
+        let keeps_selection = matches!(
+            &op,
+            EditOp::AnnotateShape { .. } | EditOp::AnnotateStroke { .. } | EditOp::Text { .. }
+        );
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1298,6 +1404,9 @@ impl Viewer {
             editor.text_edit = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                if !keeps_selection {
+                    editor.selected_annotation = None;
+                }
                 editor.mosaic_rect = None;
                 editor.mosaic_drag = None;
                 editor.resize_input = None;
@@ -1425,6 +1534,7 @@ impl Viewer {
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
                 editor.annotate_points.clear();
+                editor.selected_annotation = None;
                 editor.mosaic_rect = None;
                 editor.mosaic_drag = None;
                 editor.mosaic_points.clear();
@@ -1903,6 +2013,7 @@ impl Viewer {
         if let Some(editor) = self.editor.as_mut() {
             editor.annotate_color = color;
         }
+        self.refresh_selected_annotation(cx);
         cx.notify();
     }
 
@@ -1910,6 +2021,23 @@ impl Viewer {
         if let Some(editor) = self.editor.as_mut() {
             editor.annotate_thickness = thickness.clamp(1, MAX_ANNOTATION_THICKNESS);
         }
+        self.refresh_selected_annotation(cx);
+        cx.notify();
+    }
+
+    fn set_annotate_fill(&mut self, fill: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.annotate_fill = fill;
+        }
+        self.refresh_selected_annotation(cx);
+        cx.notify();
+    }
+
+    fn set_annotate_dashed(&mut self, dashed: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.annotate_dashed = dashed;
+        }
+        self.refresh_selected_annotation(cx);
         cx.notify();
     }
 
@@ -1917,12 +2045,131 @@ impl Viewer {
         if let Some(editor) = self.editor.as_mut() {
             editor.text_size = size.clamp(12, 256);
         }
+        self.refresh_selected_annotation(cx);
         cx.notify();
     }
 
     fn toggle_text_bold(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.as_mut() {
             editor.text_bold = !editor.text_bold;
+        }
+        self.refresh_selected_annotation(cx);
+        cx.notify();
+    }
+
+    fn select_last_annotation(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            let Some(index) = editor.doc.op_count().checked_sub(1) else {
+                return;
+            };
+            if matches!(
+                editor.doc.ops().get(index),
+                Some(EditOp::AnnotateShape { .. })
+                    | Some(EditOp::AnnotateStroke { .. })
+                    | Some(EditOp::Text { .. })
+            ) {
+                editor.selected_annotation = Some(index);
+            }
+        }
+    }
+
+    /// 把属性条当前的颜色/线宽/字号/字重回写到选中的标注对象。
+    fn refresh_selected_annotation(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(index) = editor.selected_annotation else {
+            return;
+        };
+        let Some(op) = editor.doc.ops().get(index).cloned() else {
+            editor.selected_annotation = None;
+            return;
+        };
+        let color = editor.annotate_color;
+        let thickness = editor.annotate_thickness;
+        let text_size = editor.text_size;
+        let text_bold = editor.text_bold;
+        let text_fill = editor.annotate_fill;
+        let text_dashed = editor.annotate_dashed;
+        let next = match op {
+            EditOp::AnnotateShape { rect, shape, .. } => EditOp::AnnotateShape {
+                rect,
+                shape,
+                color,
+                thickness,
+                fill: if text_fill {
+                    Some(with_alpha(color, 90))
+                } else {
+                    None
+                },
+                dashed: text_dashed,
+            },
+            EditOp::AnnotateStroke { points, .. } => EditOp::AnnotateStroke {
+                points,
+                color,
+                thickness,
+            },
+            EditOp::Text {
+                text,
+                font,
+                font_index,
+                x,
+                y,
+                angle_tenths,
+                opacity,
+                ..
+            } => EditOp::Text {
+                text,
+                font,
+                font_index,
+                x,
+                y,
+                size: text_size,
+                color,
+                angle_tenths,
+                opacity,
+                bold: text_bold,
+            },
+            _ => return,
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        match editor.doc.replace_op(index, next) {
+            Ok(()) => {
+                self.refresh_edit_texture(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.toast = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn delete_selected_annotation(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(index) = editor.selected_annotation.take() else {
+            return;
+        };
+        let removable = matches!(
+            editor.doc.ops().get(index),
+            Some(EditOp::AnnotateShape { .. })
+                | Some(EditOp::AnnotateStroke { .. })
+                | Some(EditOp::Text { .. })
+        );
+        if !removable {
+            cx.notify();
+            return;
+        }
+        match editor.doc.remove_op(index) {
+            Ok(()) => {
+                self.refresh_edit_texture(cx);
+                self.toast = Some("已删除标注，可按 Ctrl+Z 撤销".to_owned());
+            }
+            Err(error) => self.toast = Some(error.to_string()),
         }
         cx.notify();
     }
@@ -1958,6 +2205,7 @@ impl Viewer {
                 },
                 cx,
             );
+            self.select_last_annotation();
             if let Some(editor) = self.editor.as_mut() {
                 editor.annotate_points.clear();
                 editor.annotate_rect = None;
@@ -1990,9 +2238,16 @@ impl Viewer {
                 shape,
                 color,
                 thickness,
+                fill: if editor.annotate_fill {
+                    Some(with_alpha(color, 90))
+                } else {
+                    None
+                },
+                dashed: editor.annotate_dashed,
             },
             cx,
         );
+        self.select_last_annotation();
         if let Some(editor) = self.editor.as_mut() {
             editor.annotate_points.clear();
             editor.annotate_rect = None;
@@ -2420,6 +2675,7 @@ impl Viewer {
             }
         };
         self.apply_edit_op(op, cx);
+        self.select_last_annotation();
         if let Some(window) = window {
             window.focus(&self.focus);
         }
@@ -2493,6 +2749,7 @@ impl Viewer {
             editor.text_edit = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                editor.selected_annotation = None;
                 editor.mosaic_rect = None;
                 editor.mosaic_drag = None;
                 editor.resize_input = None;
@@ -2521,6 +2778,7 @@ impl Viewer {
             editor.text_edit = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                editor.selected_annotation = None;
                 editor.mosaic_rect = None;
                 editor.mosaic_drag = None;
                 editor.resize_input = None;
@@ -2729,6 +2987,75 @@ impl Viewer {
         let Some(image_point) = geom.screen_to_image(point) else {
             return;
         };
+        let annotation_mode = self.editor.as_ref().is_some_and(|editor| {
+            editor.tool == EditTool::Add
+                && editor.add_open
+                && editor.add_section == AddSection::Annotate
+        });
+        if annotation_mode {
+            let tolerance = 6.0 / geom.scale.max(0.05);
+            let hit = self.editor.as_ref().and_then(|editor| {
+                editor
+                    .doc
+                    .ops()
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, op)| annotation_hit(op, image_point, tolerance))
+                    .map(|(index, _)| index)
+            });
+            if let Some(index) = hit {
+                let op = self
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.doc.ops().get(index))
+                    .cloned();
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.selected_annotation = Some(index);
+                    let fill_active = matches!(
+                        &op,
+                        Some(EditOp::AnnotateShape { fill: Some(_), .. })
+                    );
+                    let dashed_active = matches!(
+                        &op,
+                        Some(EditOp::AnnotateShape { dashed: true, .. })
+                    );
+                    match op {
+                        Some(EditOp::AnnotateShape {
+                            color, thickness, ..
+                        })
+                        | Some(EditOp::AnnotateStroke {
+                            color, thickness, ..
+                        }) => {
+                            editor.annotate_color = color;
+                            editor.annotate_thickness = thickness;
+                            editor.annotate_fill = fill_active;
+                            editor.annotate_dashed = dashed_active;
+                        }
+                        Some(EditOp::Text {
+                            color,
+                            size,
+                            bold,
+                            ..
+                        }) => {
+                            editor.annotate_color = color;
+                            editor.text_size = size;
+                            editor.text_bold = bold;
+                        }
+                        _ => {}
+                    }
+                    editor.annotate_rect = None;
+                    editor.annotate_drag = None;
+                    editor.annotate_points.clear();
+                }
+                self.toast = None;
+                cx.notify();
+                return;
+            }
+            if let Some(editor) = self.editor.as_mut() {
+                editor.selected_annotation = None;
+            }
+        }
         let annotation_text = self.editor.as_ref().is_some_and(|editor| {
             editor.tool == EditTool::Add
                 && editor.add_open
@@ -3170,7 +3497,17 @@ impl Viewer {
         let control = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
+            "delete" | "backspace" => self.delete_selected_annotation(cx),
             "escape" => {
+                let deselected = self
+                    .editor
+                    .as_mut()
+                    .map(|editor| editor.selected_annotation.take().is_some())
+                    .unwrap_or(false);
+                if deselected {
+                    cx.notify();
+                    return;
+                }
                 let has_crop = self
                     .editor
                     .as_mut()
@@ -3292,6 +3629,7 @@ impl Viewer {
         let canvas_layer = self.render_edit_canvas(palette, cx);
         let crop_layer = self.render_crop_overlay(palette);
         let annotate_layer = self.render_annotate_overlay();
+        let annotation_selection = self.render_annotation_selection(palette);
         let mosaic_layer = self.render_mosaic_overlay();
         let annotation_bar = self.render_annotation_property_bar(palette, cx);
         let text_editor = self.render_annotation_text_editor(palette);
@@ -3318,6 +3656,7 @@ impl Viewer {
             .child(canvas_layer)
             .children(crop_layer)
             .children(annotate_layer)
+            .children(annotation_selection)
             .children(mosaic_layer)
             .children(annotation_bar)
             .children(text_editor)
@@ -6742,12 +7081,39 @@ impl Viewer {
             return None;
         }
         let geom = self.edit_geom()?;
-        let active_width = editor.annotate_thickness;
-        let active_color = editor.annotate_color;
-        let is_text = editor.annotate_kind == AnnotateKind::Text;
-        let text_size = editor.text_size;
-        let text_bold = editor.text_bold;
-        let bar_width = if is_text { 520.0 } else { 430.0 };
+        let selected = editor
+            .selected_annotation
+            .and_then(|index| editor.doc.ops().get(index));
+        let active_width = match selected {
+            Some(EditOp::AnnotateShape { thickness, .. })
+            | Some(EditOp::AnnotateStroke { thickness, .. }) => *thickness,
+            _ => editor.annotate_thickness,
+        };
+        let active_color = match selected {
+            Some(EditOp::AnnotateShape { color, .. })
+            | Some(EditOp::AnnotateStroke { color, .. })
+            | Some(EditOp::Text { color, .. }) => *color,
+            _ => editor.annotate_color,
+        };
+        let active_fill = match selected {
+            Some(EditOp::AnnotateShape { fill, .. }) => fill.is_some(),
+            _ => editor.annotate_fill,
+        };
+        let active_dashed = match selected {
+            Some(EditOp::AnnotateShape { dashed, .. }) => *dashed,
+            _ => editor.annotate_dashed,
+        };
+        let is_text = editor.annotate_kind == AnnotateKind::Text
+            || matches!(selected, Some(EditOp::Text { .. }));
+        let text_size = match selected {
+            Some(EditOp::Text { size, .. }) => *size,
+            _ => editor.text_size,
+        };
+        let text_bold = match selected {
+            Some(EditOp::Text { bold, .. }) => *bold,
+            _ => editor.text_bold,
+        };
+        let bar_width = if is_text { 520.0 } else { 500.0 };
         let left = (geom.canvas_x + (geom.canvas_w - bar_width) * 0.5).max(8.0);
         let mut bar = div()
             .absolute()
@@ -6866,6 +7232,7 @@ impl Viewer {
         }
         bar = bar.child(
             div()
+                .id("bar-line-style")
                 .h(px(26.))
                 .px(px(8.))
                 .flex()
@@ -6874,8 +7241,12 @@ impl Viewer {
                 .rounded(px(5.))
                 .text_size(px(11.))
                 .text_color(rgb(palette.text))
-                .child("实线")
-                .child(div().text_size(px(8.)).text_color(rgb(palette.faint)).child("▾")),
+                .cursor(CursorStyle::PointingHand)
+                .child(if active_dashed { "虚线" } else { "实线" })
+                .child(div().text_size(px(8.)).text_color(rgb(palette.faint)).child("▾"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_annotate_dashed(!active_dashed, cx);
+                })),
         );
         for width in ANNOTATION_WIDTHS {
             let active = width == active_width;
@@ -6906,6 +7277,32 @@ impl Viewer {
                     })),
             );
         }
+        bar = bar.child(
+            div()
+                .id("bar-fill")
+                .w(px(26.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .bg(if active_fill {
+                    tint(palette.accent, 0.12)
+                } else {
+                    Hsla::from(rgb(palette.panel))
+                })
+                .text_size(px(12.))
+                .text_color(rgb(if active_fill {
+                    palette.accent
+                } else {
+                    palette.muted
+                }))
+                .cursor(CursorStyle::PointingHand)
+                .child("▦")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_annotate_fill(!active_fill, cx);
+                })),
+        );
         bar = bar.child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)));
         for (label, color) in ANNOTATION_COLORS {
             let active = color == active_color;
@@ -7032,6 +7429,66 @@ impl Viewer {
                                 shape_outline_path(shape, selection_rect, thickness)
                             {
                                 window.paint_path(path, color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full(),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_annotation_selection(&self, palette: Palette) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        if editor.tool != EditTool::Add
+            || !editor.add_open
+            || editor.add_section != AddSection::Annotate
+        {
+            return None;
+        }
+        let index = editor.selected_annotation?;
+        let op = editor.doc.ops().get(index)?;
+        let (x, y, w, h) = annotation_bounds(op)?;
+        let geom = self.edit_geom()?;
+        if geom.scale <= 0.0 || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let (sx, sy) = geom.image_to_screen((x, y));
+        let sw = w * geom.scale;
+        let sh = h * geom.scale;
+        let accent = rgb(palette.accent);
+        Some(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .size_full()
+                .child(
+                    canvas(
+                        move |_, _, _| (),
+                        move |_, _, window, _| {
+                            let rect = (sx, sy, sw, sh);
+                            if let Some(path) =
+                                shape_outline_path(CropShape::Rectangle, rect, 1.5)
+                            {
+                                window.paint_path(path, accent);
+                            }
+                            for (hx, hy) in [
+                                (sx, sy),
+                                (sx + sw * 0.5, sy),
+                                (sx + sw, sy),
+                                (sx, sy + sh * 0.5),
+                                (sx + sw, sy + sh * 0.5),
+                                (sx, sy + sh),
+                                (sx + sw * 0.5, sy + sh),
+                                (sx + sw, sy + sh),
+                            ] {
+                                if let Some(path) = filled_square_path(hx, hy, 4.0) {
+                                    window.paint_path(path, accent);
+                                }
                             }
                         },
                     )
@@ -7371,6 +7828,16 @@ fn shape_hole_path(
     builder.build().ok()
 }
 
+fn filled_square_path(cx: f32, cy: f32, half: f32) -> Option<gpui::Path<Pixels>> {
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(cx - half), px(cy - half)));
+    builder.line_to(point(px(cx + half), px(cy - half)));
+    builder.line_to(point(px(cx + half), px(cy + half)));
+    builder.line_to(point(px(cx - half), px(cy + half)));
+    builder.close();
+    builder.build().ok()
+}
+
 fn shape_outline_path(
     shape: CropShape,
     selection_rect: (f32, f32, f32, f32),
@@ -7655,7 +8122,59 @@ pub(crate) fn format_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ResizeUnit;
+    use super::{
+        ResizeUnit, annotation_bounds, annotation_hit,
+    };
+    use mira_core::edit::{AnnotationShape, CropRect, EditOp};
+
+    #[test]
+    fn annotation_hit_prefers_border_and_ignores_shape_interior() {
+        let op = EditOp::AnnotateShape {
+            rect: CropRect::new(100, 100, 200, 120).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 8,
+            fill: None,
+            dashed: false,
+        };
+        assert!(annotation_hit(&op, (100.0, 160.0), 4.0));
+        assert!(annotation_hit(&op, (200.0, 100.0), 4.0));
+        assert!(!annotation_hit(&op, (200.0, 160.0), 4.0));
+        assert!(!annotation_hit(&op, (20.0, 20.0), 4.0));
+    }
+
+    #[test]
+    fn annotation_hit_covers_small_point_icons_entirely() {
+        let op = EditOp::AnnotateShape {
+            rect: CropRect::new(300, 300, 64, 64).unwrap(),
+            shape: AnnotationShape::Check,
+            color: [0, 255, 0, 255],
+            thickness: 6,
+            fill: None,
+            dashed: false,
+        };
+        assert!(annotation_hit(&op, (332.0, 332.0), 2.0));
+    }
+
+    #[test]
+    fn annotation_hit_follows_text_bounds() {
+        let font = std::sync::Arc::new(Vec::new());
+        let op = EditOp::Text {
+            text: "测试".into(),
+            font,
+            font_index: 0,
+            x: 40,
+            y: 50,
+            size: 32,
+            color: [255, 255, 255, 255],
+            angle_tenths: 0,
+            opacity: 100,
+            bold: false,
+        };
+        let (x, y, w, h) = annotation_bounds(&op).unwrap();
+        assert!(w >= 64.0 && h >= 32.0);
+        assert!(annotation_hit(&op, (x + w * 0.5, y + h * 0.5), 1.0));
+    }
 
     #[test]
     fn resize_unit_formats_pixels_in_the_selected_unit() {

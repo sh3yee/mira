@@ -110,6 +110,10 @@ pub enum EditOp {
         shape: AnnotationShape,
         color: [u8; 4],
         thickness: u32,
+        /// 形状内部的填充色；`None` 表示不填充。
+        fill: Option<[u8; 4]>,
+        /// 边框使用虚线。
+        dashed: bool,
     },
     /// 自由手绘标注：按点序列画圆头折线。
     AnnotateStroke {
@@ -147,6 +151,8 @@ pub enum EditOp {
     },
     /// 水印：按参数把文字平铺或单次盖在整张图上。
     Watermark(WatermarkParams),
+    /// 删除历史里的一条标注；只在重建历史时生效，不直接改动像素。
+    RemoveAnnotation { target: usize },
     /// 任意角度旋转（顺时针为正，画布随之扩大，空出的角落保持透明）。
     RotateFree { angle_tenths: i32 },
 }
@@ -420,6 +426,34 @@ fn draw_line(
     }
 }
 
+fn draw_line_dashed(
+    image: &mut RgbaImage,
+    from: (f32, f32),
+    to: (f32, f32),
+    thickness: u32,
+    color: [u8; 4],
+    dashed: bool,
+) {
+    if !dashed {
+        draw_line(image, from, to, thickness, color);
+        return;
+    }
+    let radius = thickness.max(1) as f32 * 0.5;
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length = (dx * dx + dy * dy).sqrt();
+    let steps = (length * 2.0).ceil().max(1.0) as u32;
+    let unit = (thickness.max(1) as f32 * 2.5).max(4.0);
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let along = length * t;
+        if ((along / unit) as i32) % 2 != 0 {
+            continue;
+        }
+        draw_disc(image, from.0 + dx * t, from.1 + dy * t, radius, color);
+    }
+}
+
 fn draw_polyline(image: &mut RgbaImage, points: &[(f32, f32)], thickness: u32, color: [u8; 4]) {
     for pair in points.windows(2) {
         draw_line(image, pair[0], pair[1], thickness, color);
@@ -506,6 +540,8 @@ fn annotate_shape(
     shape: AnnotationShape,
     color: [u8; 4],
     thickness: u32,
+    fill: Option<[u8; 4]>,
+    dashed: bool,
 ) -> Result<RgbaImage> {
     if !rect.fits((image.width(), image.height())) {
         return Err(Error::Edit("标注区域超出图像".to_owned()));
@@ -532,31 +568,58 @@ fn annotate_shape(
     match shape {
         AnnotationShape::Rectangle | AnnotationShape::Ellipse => {
             let inner = 1.0 - t / rx.min(ry);
+            let dash_unit = (t * 2.5).max(4.0);
             for y in rect.y..rect.y + rect.height {
                 for x in rect.x..rect.x + rect.width {
                     let px = x as f32 + 0.5;
                     let py = y as f32 + 0.5;
-                    let border = match shape {
+                    let (border, inside) = match shape {
                         AnnotationShape::Rectangle => {
-                            px < left + t || px > right - t || py < top + t || py > bottom - t
+                            let border = px < left + t
+                                || px > right - t
+                                || py < top + t
+                                || py > bottom - t;
+                            (border, !border)
                         }
                         AnnotationShape::Ellipse => {
                             let nx = (px - cx) / rx;
                             let ny = (py - cy) / ry;
                             let d = (nx * nx + ny * ny).sqrt();
-                            d <= 1.0 && d >= inner.max(0.0)
+                            (d <= 1.0 && d >= inner.max(0.0), d <= 1.0)
                         }
-                        _ => false,
+                        _ => (false, false),
                     };
                     if border {
-                        blend_pixel(out.get_pixel_mut(x, y), color);
+                        let along = if (px - left).min(right - px) < (py - top).min(bottom - py)
+                        {
+                            py - top
+                        } else {
+                            px - left
+                        };
+                        let visible = !dashed || ((along / dash_unit) as i32) % 2 == 0;
+                        if visible {
+                            blend_pixel(out.get_pixel_mut(x, y), color);
+                        }
+                    } else if inside {
+                        if let Some(fill) = fill {
+                            blend_pixel(out.get_pixel_mut(x, y), fill);
+                        }
                     }
                 }
             }
         }
-        AnnotationShape::Line => draw_line(&mut out, (left, top), (right, bottom), thickness, color),
+        AnnotationShape::Line => {
+            draw_line_dashed(&mut out, (left, top), (right, bottom), thickness, color, dashed)
+        }
         AnnotationShape::Arrow => {
-            draw_line(&mut out, (left, top), (right, bottom), thickness, color);
+            draw_line_dashed(
+                &mut out,
+                (left, top),
+                (right, bottom),
+                thickness,
+                color,
+                dashed,
+            );
             let dx = right - left;
             let dy = bottom - top;
             let length = (dx * dx + dy * dy).sqrt();
@@ -1293,7 +1356,9 @@ impl EditOp {
                 shape,
                 color,
                 thickness,
-            } => annotate_shape(image, rect, shape, color, thickness),
+                fill,
+                dashed,
+            } => annotate_shape(image, rect, shape, color, thickness, fill, dashed),
             EditOp::AnnotateStroke {
                 points,
                 color,
@@ -1307,6 +1372,7 @@ impl EditOp {
             } => mosaic_brush(image, &points, radius, block),
             EditOp::Tone(params) => tone(image, &params),
             EditOp::Watermark(params) => watermark_text(image, &params),
+            EditOp::RemoveAnnotation { .. } => Ok(image.clone()),
             EditOp::RotateFree { angle_tenths } => rotate_free(image, angle_tenths),
             EditOp::Text {
                 text,
@@ -1429,11 +1495,39 @@ impl EditDoc {
         self.ops.len()
     }
 
+    /// 历史操作只读视图，供编辑器做对象选中/命中测试。
+    pub fn ops(&self) -> &[EditOp] {
+        &self.ops
+    }
+
     pub fn apply(&mut self, op: EditOp) -> Result<()> {
+        if matches!(op, EditOp::RemoveAnnotation { .. }) {
+            self.ops.push(op);
+            self.redo.clear();
+            return self.rebuild();
+        }
         let next = op.clone().apply(&self.working)?;
         self.working = next;
         self.ops.push(op);
         self.redo.clear();
+        Ok(())
+    }
+
+    /// 删除一条标注：写入删除标记后整段重放，删除本身也可撤销。
+    pub fn remove_op(&mut self, target: usize) -> Result<()> {
+        if target >= self.ops.len() {
+            return Err(Error::Edit("要删除的对象不存在".to_owned()));
+        }
+        if matches!(self.ops[target], EditOp::RemoveAnnotation { .. }) {
+            return Err(Error::Edit("该对象已删除".to_owned()));
+        }
+        self.ops.push(EditOp::RemoveAnnotation { target });
+        self.redo.clear();
+        if let Err(error) = self.rebuild() {
+            self.ops.pop();
+            let _ = self.rebuild();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1470,6 +1564,10 @@ impl EditDoc {
         let Some(op) = self.redo.pop() else {
             return Ok(());
         };
+        if matches!(op, EditOp::RemoveAnnotation { .. }) {
+            self.ops.push(op);
+            return self.rebuild();
+        }
         let next = op.clone().apply(&self.working)?;
         self.working = next;
         self.ops.push(op);
@@ -1482,8 +1580,17 @@ impl EditDoc {
     }
 
     fn rebuild(&mut self) -> Result<()> {
+        let mut active: Vec<(usize, &EditOp)> = Vec::with_capacity(self.ops.len());
+        for (index, op) in self.ops.iter().enumerate() {
+            match op {
+                EditOp::RemoveAnnotation { target } => {
+                    active.retain(|(slot, _)| slot != target);
+                }
+                _ => active.push((index, op)),
+            }
+        }
         let mut image = self.source.clone();
-        for op in &self.ops {
+        for (_, op) in active {
             image = op.clone().apply(&image)?;
         }
         self.working = image;
@@ -1571,6 +1678,8 @@ mod tests {
             shape: AnnotationShape::Rectangle,
             color: [255, 0, 0, 255],
             thickness: 2,
+            fill: None,
+            dashed: false,
         }
         .apply(&image)
         .unwrap();
@@ -1581,6 +1690,60 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_annotation_is_undoable() {
+        let image = RgbaImage::from_pixel(20, 20, Rgba([255, 255, 255, 255]));
+        let mut doc = EditDoc::new(image.clone());
+        doc.apply(EditOp::AnnotateShape {
+            rect: CropRect::new(2, 2, 10, 10).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 2,
+            fill: None,
+            dashed: false,
+        })
+        .unwrap();
+        assert_eq!(doc.working().get_pixel(2, 7)[0], 255);
+        doc.remove_op(0).unwrap();
+        assert_eq!(doc.working().get_pixel(2, 7), image.get_pixel(2, 7));
+        doc.undo().unwrap();
+        assert_eq!(doc.working().get_pixel(2, 7)[0], 255);
+        doc.redo().unwrap();
+        assert_eq!(doc.working().get_pixel(2, 7), image.get_pixel(2, 7));
+    }
+
+    #[test]
+    fn rectangle_annotation_can_fill_and_dash() {
+        let image = RgbaImage::from_pixel(24, 24, Rgba([255, 255, 255, 255]));
+        let filled = EditOp::AnnotateShape {
+            rect: CropRect::new(2, 2, 16, 16).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 2,
+            fill: Some([0, 0, 255, 255]),
+            dashed: false,
+        }
+        .apply(&image)
+        .unwrap();
+        assert_eq!(*filled.get_pixel(10, 10), Rgba([0, 0, 255, 255]));
+        assert_eq!(*filled.get_pixel(2, 10), Rgba([255, 0, 0, 255]));
+        assert_eq!(*filled.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        let dashed = EditOp::AnnotateShape {
+            rect: CropRect::new(2, 2, 16, 16).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 2,
+            fill: None,
+            dashed: true,
+        }
+        .apply(&image)
+        .unwrap();
+        let painted = (2..18)
+            .filter(|x| dashed.get_pixel(*x, 2)[1] != 255)
+            .count();
+        assert!(painted > 0 && painted < 16);
+    }
+
+    #[test]
     fn ellipse_annotation_keeps_the_center_and_corners() {
         let image = sample(20, 20);
         let out = EditOp::AnnotateShape {
@@ -1588,6 +1751,8 @@ mod tests {
             shape: AnnotationShape::Ellipse,
             color: [0, 0, 255, 255],
             thickness: 3,
+            fill: None,
+            dashed: false,
         }
         .apply(&image)
         .unwrap();
@@ -1604,6 +1769,8 @@ mod tests {
             shape: AnnotationShape::Rectangle,
             color: [255, 0, 0, 255],
             thickness: 2,
+            fill: None,
+            dashed: false,
         };
         assert!(out_of_bounds.apply(&image).is_err());
         let zero_thickness = EditOp::AnnotateShape {
@@ -1611,6 +1778,8 @@ mod tests {
             shape: AnnotationShape::Rectangle,
             color: [255, 0, 0, 255],
             thickness: 0,
+            fill: None,
+            dashed: false,
         };
         assert!(zero_thickness.apply(&image).is_err());
     }
