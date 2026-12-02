@@ -89,6 +89,7 @@ cargo test -p mira-core
 ## 文档
 
 - `docs/REQUIREMENTS.md` — 需求 v1.0（已定稿；2026-11-30 追加编辑方向）
-- `docs/EDITING.md` — 图片编辑模式、WPS 功能对标与 E0–E6 分期
+- `docs/WPS-PARITY.md` — **WPS 图片菜单 / 面板功能与样式规范（UI 唯一依据，含实拍截图）**
+- `docs/EDITING.md` — 图片编辑实现计划与 E0–E6 分期（UI 以 WPS-PARITY 为准）
 - `docs/ARCHITECTURE.md` — 架构与线程模型
 - `docs/GPUI-VALIDATION.md` — GPUI 0.2.2 可行性验证结论（原 spike 001，已归档）
