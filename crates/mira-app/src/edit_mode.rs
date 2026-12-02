@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, RenderImage, ScrollDelta, ScrollWheelEvent,
-    Window, canvas, div, point, prelude::*, px, rgb, size, svg,
+    Window, canvas, div, point, prelude::*, px, rgb, rgba, size, svg,
 };
 use image::RgbaImage;
 use mira_core::edit::{
@@ -54,6 +54,7 @@ pub(crate) enum EditTool {
     Crop,
     Rotate,
     Annotate,
+    Mosaic,
     Adjust,
     Filter,
     Watermark,
@@ -61,9 +62,10 @@ pub(crate) enum EditTool {
     Ai,
 }
 
-pub(crate) const TOOLS: [EditTool; 7] = [
+pub(crate) const TOOLS: [EditTool; 8] = [
     EditTool::Crop,
     EditTool::Annotate,
+    EditTool::Mosaic,
     EditTool::Adjust,
     EditTool::Filter,
     EditTool::Watermark,
@@ -77,6 +79,7 @@ impl EditTool {
             EditTool::Crop => "crop",
             EditTool::Rotate => "rotate",
             EditTool::Annotate => "annotate",
+            EditTool::Mosaic => "mosaic",
             EditTool::Adjust => "adjust",
             EditTool::Filter => "filter",
             EditTool::Watermark => "watermark",
@@ -90,6 +93,7 @@ impl EditTool {
             EditTool::Crop => "裁剪",
             EditTool::Rotate => "旋转",
             EditTool::Annotate => "标注",
+            EditTool::Mosaic => "马赛克",
             EditTool::Adjust => "调色",
             EditTool::Filter => "滤镜",
             EditTool::Watermark => "水印",
@@ -115,7 +119,10 @@ impl EditTool {
     }
 
     pub(crate) fn ready(self) -> bool {
-        matches!(self, EditTool::Crop | EditTool::Rotate | EditTool::Annotate)
+        matches!(
+            self,
+            EditTool::Crop | EditTool::Rotate | EditTool::Annotate | EditTool::Mosaic
+        )
     }
 }
 
@@ -247,6 +254,8 @@ const ANNOTATION_COLORS: [(&str, [u8; 4]); 6] = [
 ];
 
 const ANNOTATION_WIDTHS: [u32; 4] = [4, 8, 16, 32];
+
+const MOSAIC_BLOCKS: [u32; 4] = [8, 16, 24, 32];
 
 fn annotation_shape_label(shape: AnnotationShape) -> &'static str {
     match shape {
@@ -475,6 +484,9 @@ pub(crate) struct EditSession {
     annotate_thickness: u32,
     annotate_rect: Option<CropRectF>,
     annotate_drag: Option<(f32, f32)>,
+    mosaic_block: u32,
+    mosaic_rect: Option<CropRectF>,
+    mosaic_drag: Option<(f32, f32)>,
     straighten_angle: f32,
     straighten_input: Option<Entity<TextInput>>,
     resize_width: u32,
@@ -505,6 +517,9 @@ impl EditSession {
             annotate_thickness: 16,
             annotate_rect: None,
             annotate_drag: None,
+            mosaic_block: 16,
+            mosaic_rect: None,
+            mosaic_drag: None,
             straighten_angle: 0.0,
             straighten_input: None,
             resize_width: width,
@@ -788,6 +803,8 @@ impl Viewer {
             editor.crop_drag = None;
             editor.annotate_rect = None;
             editor.annotate_drag = None;
+            editor.mosaic_rect = None;
+            editor.mosaic_drag = None;
         }
         if tool == EditTool::Crop && editor.crop.is_none() {
             let bounds = editor.dimensions();
@@ -861,6 +878,8 @@ impl Viewer {
                 editor.crop_drag = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                editor.mosaic_rect = None;
+                editor.mosaic_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -965,6 +984,39 @@ impl Viewer {
             cx,
         );
         cx.notify();
+    }
+
+
+    fn set_mosaic_block(&mut self, block: u32, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.mosaic_block = block;
+        }
+        cx.notify();
+    }
+
+    fn apply_mosaic(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(selection) = editor.mosaic_rect else {
+            self.toast = Some("请先在图上框选马赛克区域".to_owned());
+            cx.notify();
+            return;
+        };
+        let dimensions = editor.doc.dimensions();
+        let Some(rect) = CropRect::from_f32(
+            selection.x,
+            selection.y,
+            selection.width,
+            selection.height,
+            dimensions,
+        ) else {
+            self.toast = Some("马赛克区域无效".to_owned());
+            cx.notify();
+            return;
+        };
+        let block = editor.mosaic_block;
+        self.apply_edit_op(EditOp::Mosaic { rect, block }, cx);
     }
 
     fn begin_straighten_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1169,6 +1221,8 @@ impl Viewer {
                 editor.crop_drag = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                editor.mosaic_rect = None;
+                editor.mosaic_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -1189,6 +1243,8 @@ impl Viewer {
                 editor.crop_drag = None;
                 editor.annotate_rect = None;
                 editor.annotate_drag = None;
+                editor.mosaic_rect = None;
+                editor.mosaic_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -1398,14 +1454,24 @@ impl Viewer {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if editor.tool == EditTool::Annotate {
-            editor.annotate_drag = Some(image_point);
-            editor.annotate_rect = Some(CropRectF {
-                x: image_point.0,
-                y: image_point.1,
-                width: 0.0,
-                height: 0.0,
-            });
+        if editor.tool == EditTool::Annotate || editor.tool == EditTool::Mosaic {
+            if editor.tool == EditTool::Annotate {
+                editor.annotate_drag = Some(image_point);
+                editor.annotate_rect = Some(CropRectF {
+                    x: image_point.0,
+                    y: image_point.1,
+                    width: 0.0,
+                    height: 0.0,
+                });
+            } else {
+                editor.mosaic_drag = Some(image_point);
+                editor.mosaic_rect = Some(CropRectF {
+                    x: image_point.0,
+                    y: image_point.1,
+                    width: 0.0,
+                    height: 0.0,
+                });
+            }
             self.toast = None;
             cx.notify();
             return;
@@ -1466,6 +1532,14 @@ impl Viewer {
                     editor.doc.height() as f32,
                 );
                 editor.annotate_rect = Some(CropRectF::from_points(start, current, bounds));
+                changed = true;
+            } else if let Some(start) = editor.mosaic_drag {
+                let current = geom.screen_to_image_clamped(now);
+                let bounds = (
+                    editor.doc.width() as f32,
+                    editor.doc.height() as f32,
+                );
+                editor.mosaic_rect = Some(CropRectF::from_points(start, current, bounds));
                 changed = true;
             } else if let Some(drag) = editor.crop_drag {
                 let current = geom.screen_to_image_clamped(now);
@@ -1580,6 +1654,15 @@ impl Viewer {
                 .unwrap_or(true)
             {
                 editor.annotate_rect = None;
+            }
+        }
+        if editor.mosaic_drag.take().is_some() {
+            if editor
+                .mosaic_rect
+                .map(CropRectF::is_tiny)
+                .unwrap_or(true)
+            {
+                editor.mosaic_rect = None;
             }
         }
         editor.crop_drag = None;
@@ -1789,6 +1872,7 @@ impl Viewer {
         let canvas_layer = self.render_edit_canvas(palette, cx);
         let crop_layer = self.render_crop_overlay(palette);
         let annotate_layer = self.render_annotate_overlay();
+        let mosaic_layer = self.render_mosaic_overlay();
 
         let root = div()
             .id("edit-root")
@@ -1811,6 +1895,7 @@ impl Viewer {
             .child(canvas_layer)
             .children(crop_layer)
             .children(annotate_layer)
+            .children(mosaic_layer)
             .children(self.render_edit_loading(palette))
             .child(self.render_edit_rail(palette, cx))
             .child(self.render_edit_global_bar(palette, window, cx))
@@ -1928,7 +2013,10 @@ impl Viewer {
             .w(px(canvas_w))
             .h(px(canvas_h))
             .overflow_hidden()
-            .cursor(if matches!(editor.tool, EditTool::Crop | EditTool::Annotate) {
+            .cursor(if matches!(
+                editor.tool,
+                EditTool::Crop | EditTool::Annotate | EditTool::Mosaic
+            ) {
                 CursorStyle::Crosshair
             } else {
                 CursorStyle::OpenHand
@@ -2124,6 +2212,9 @@ impl Viewer {
         }
         if tool == EditTool::Annotate {
             return self.render_annotate_inspector(palette, cx);
+        }
+        if tool == EditTool::Mosaic {
+            return self.render_mosaic_inspector(palette, cx);
         }
         let crop = self.editor.as_ref().and_then(|editor| editor.crop);
         let dimensions = self
@@ -2332,6 +2423,93 @@ impl Viewer {
             .flex_1()
             .overflow_y_scroll()
             .into_any_element()
+    }
+
+    fn render_mosaic_inspector(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let active_block = editor.mosaic_block;
+        let can_apply = editor
+            .mosaic_rect
+            .map(|rect| !rect.is_tiny())
+            .unwrap_or(false);
+
+        let mut body = div().flex().flex_col().gap(px(10.)).p(px(12.));
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.muted))
+                .child("颗粒"),
+        );
+        let mut blocks = div().flex().gap(px(6.));
+        for block in MOSAIC_BLOCKS {
+            let active = block == active_block;
+            blocks = blocks.child(
+                div()
+                    .id(("mosaic-block", block as usize))
+                    .flex_1()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if active {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(11.))
+                    .text_color(rgb(if active { palette.accent } else { palette.muted }))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+                    .child(format!("{block}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_mosaic_block(block, cx);
+                    })),
+            );
+        }
+        body = body.child(blocks);
+        body = body.child(
+            div()
+                .id("mosaic-apply")
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(if can_apply {
+                    Hsla::from(rgb(palette.accent))
+                } else {
+                    Hsla::from(rgb(palette.panel_border))
+                })
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(if can_apply { palette.panel } else { palette.muted }))
+                .cursor(if can_apply {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::Arrow
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_apply {
+                        this.apply_mosaic(cx);
+                    }
+                }))
+                .child("应用马赛克"),
+        );
+        body.into_any_element()
     }
 
     fn render_annotate_inspector(
@@ -3444,6 +3622,36 @@ impl Viewer {
                     .top(px(0.))
                     .size_full(),
                 )
+                .into_any_element(),
+        )
+    }
+
+    fn render_mosaic_overlay(&self) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        if editor.tool != EditTool::Mosaic {
+            return None;
+        }
+        let rect = editor.mosaic_rect?;
+        let geom = self.edit_geom()?;
+        if geom.scale <= 0.0 || rect.is_tiny() {
+            return None;
+        }
+        let (sel_x, sel_y) = geom.image_to_screen((rect.x, rect.y));
+        let sel_w = rect.width * geom.scale;
+        let sel_h = rect.height * geom.scale;
+        if sel_w < 1.0 || sel_h < 1.0 {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(sel_x))
+                .top(px(sel_y))
+                .w(px(sel_w))
+                .h(px(sel_h))
+                .border_1()
+                .border_color(rgba(0x2b6cffff))
+                .bg(rgba(0x2b6cff24))
                 .into_any_element(),
         )
     }

@@ -100,6 +100,8 @@ pub enum EditOp {
         color: [u8; 4],
         thickness: u32,
     },
+    /// 将矩形区域像素化（马赛克），块越大遮挡越强。
+    Mosaic { rect: CropRect, block: u32 },
 }
 
 /// 输出图允许的最大像素数，避免误输入把内存打爆。
@@ -306,6 +308,52 @@ fn annotate_shape(
     Ok(out)
 }
 
+/// 马赛克块大小上限（像素）。
+pub const MAX_MOSAIC_BLOCK: u32 = 128;
+
+fn mosaic(image: &RgbaImage, rect: CropRect, block: u32) -> Result<RgbaImage> {
+    if !rect.fits((image.width(), image.height())) {
+        return Err(Error::Edit("马赛克区域超出图像".to_owned()));
+    }
+    if block < 2 || block > MAX_MOSAIC_BLOCK {
+        return Err(Error::Edit(format!(
+            "马赛克块需要在 2–{} 像素之间",
+            MAX_MOSAIC_BLOCK
+        )));
+    }
+    let mut out = image.clone();
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height;
+    let mut by = rect.y;
+    while by < bottom {
+        let y_end = (by + block).min(bottom);
+        let mut bx = rect.x;
+        while bx < right {
+            let x_end = (bx + block).min(right);
+            let mut sums = [0u64; 4];
+            let mut count = 0u64;
+            for y in by..y_end {
+                for x in bx..x_end {
+                    let pixel = image.get_pixel(x, y);
+                    for channel in 0..4 {
+                        sums[channel] += u64::from(pixel[channel]);
+                    }
+                    count += 1;
+                }
+            }
+            let avg = sums.map(|sum| (sum / count.max(1)) as u8);
+            for y in by..y_end {
+                for x in bx..x_end {
+                    out.put_pixel(x, y, Rgba(avg));
+                }
+            }
+            bx = x_end;
+        }
+        by = y_end;
+    }
+    Ok(out)
+}
+
 impl EditOp {
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
         match self {
@@ -354,6 +402,7 @@ impl EditOp {
                 color,
                 thickness,
             } => annotate_shape(image, rect, shape, color, thickness),
+            EditOp::Mosaic { rect, block } => mosaic(image, rect, block),
             EditOp::Resize { width, height } => {
                 if width == 0 || height == 0 {
                     return Err(Error::Edit("目标尺寸必须大于 0".to_owned()));
@@ -592,6 +641,46 @@ mod tests {
             thickness: 0,
         };
         assert!(zero_thickness.apply(&image).is_err());
+    }
+
+    #[test]
+    fn mosaic_uniformizes_each_block_without_changing_size() {
+        let image = sample(8, 8);
+        let out = EditOp::Mosaic {
+            rect: CropRect::new(2, 2, 4, 4).unwrap(),
+            block: 2,
+        }
+        .apply(&image)
+        .unwrap();
+        assert_eq!(out.dimensions(), image.dimensions());
+        assert_eq!(out.get_pixel(2, 2), out.get_pixel(3, 3));
+        assert_eq!(out.get_pixel(4, 4), out.get_pixel(5, 5));
+        assert_ne!(out.get_pixel(3, 3), image.get_pixel(3, 3));
+        assert_eq!(out.get_pixel(0, 0), image.get_pixel(0, 0));
+        assert_eq!(out.get_pixel(7, 7), image.get_pixel(7, 7));
+    }
+
+    #[test]
+    fn mosaic_rejects_invalid_block_and_bounds() {
+        let image = sample(10, 10);
+        let rect = CropRect::new(1, 1, 4, 4).unwrap();
+        assert!(EditOp::Mosaic { rect, block: 0 }.apply(&image).is_err());
+        assert!(
+            EditOp::Mosaic {
+                rect,
+                block: MAX_MOSAIC_BLOCK + 1
+            }
+            .apply(&image)
+            .is_err()
+        );
+        assert!(
+            EditOp::Mosaic {
+                rect: CropRect::new(9, 9, 4, 4).unwrap(),
+                block: 4
+            }
+            .apply(&image)
+            .is_err()
+        );
     }
 
     #[test]
