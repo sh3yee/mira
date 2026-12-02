@@ -4020,7 +4020,7 @@ impl Viewer {
                             .text_color(rgb(palette.text))
                             .child(section.label()),
                     )
-                    .child(disclosure_icon(expanded, 10., palette.faint))
+                    .child(disclosure_icon(expanded, 12., palette.muted))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_add_section(section, cx);
                     })),
@@ -7284,7 +7284,8 @@ impl Viewer {
                     } else {
                         Hsla::from(rgb(palette.panel))
                     })
-                    .text_size(px(10.))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(rgb(if active {
                         palette.accent
                     } else {
@@ -7425,9 +7426,43 @@ impl Viewer {
         {
             return None;
         }
-        let rect = editor.annotate_rect?;
         let geom = self.edit_geom()?;
-        if geom.scale <= 0.0 || rect.is_tiny() {
+        if geom.scale <= 0.0 {
+            return None;
+        }
+        if editor.annotate_kind == AnnotateKind::Brush && editor.annotate_points.len() >= 2 {
+            let points: Vec<(f32, f32)> = editor
+                .annotate_points
+                .iter()
+                .map(|point| geom.image_to_screen(*point))
+                .collect();
+            let width = (editor.annotate_thickness as f32 * geom.scale).max(1.5);
+            let color = annotation_color(editor.annotate_color);
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full()
+                    .child(
+                        canvas(
+                            move |_, _, _| (),
+                            move |_, _, window, _| {
+                                if let Some(path) = polyline_path(&points, width) {
+                                    window.paint_path(path, color);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full(),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let rect = editor.annotate_rect?;
+        if rect.is_tiny() {
             return None;
         }
         let (sel_x, sel_y) = geom.image_to_screen((rect.x, rect.y));
@@ -7881,6 +7916,19 @@ fn shape_outline_path(
         builder.line_to(point(px(*x), px(*y)));
     }
     builder.close();
+    builder.build().ok()
+}
+
+/// 手绘笔画在屏幕坐标里的实时预览路径。
+fn polyline_path(points: &[(f32, f32)], width: f32) -> Option<gpui::Path<Pixels>> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut builder = PathBuilder::stroke(px(width));
+    builder.move_to(point(px(points[0].0), px(points[0].1)));
+    for (x, y) in points.iter().skip(1) {
+        builder.line_to(point(px(*x), px(*y)));
+    }
     builder.build().ok()
 }
 

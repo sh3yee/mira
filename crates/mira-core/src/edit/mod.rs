@@ -626,14 +626,22 @@ fn annotate_shape(
             if length > 1.0 {
                 let ux = dx / length;
                 let uy = dy / length;
-                let head = (t * 3.0).clamp(8.0, length * 0.35);
-                let wing = head * 0.55;
+                let head = (t * 5.0).clamp(10.0, length * 0.4);
+                let wing = head * 0.5;
                 let base = (right - ux * head, bottom - uy * head);
-                fill_triangle(
+                // 开放 V 形箭头，对齐 Kubai 线性箭头，不用实心三角。
+                draw_line(
                     &mut out,
-                    (right, bottom),
                     (base.0 - uy * wing, base.1 + ux * wing),
+                    (right, bottom),
+                    thickness,
+                    color,
+                );
+                draw_line(
+                    &mut out,
                     (base.0 + uy * wing, base.1 - ux * wing),
+                    (right, bottom),
+                    thickness,
                     color,
                 );
             }
