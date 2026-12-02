@@ -14,7 +14,8 @@ use gpui::{
 };
 use image::RgbaImage;
 use mira_core::edit::{
-    CropRect, CropShape, EditDoc, EditOp, MAX_STRAIGHTEN_TENTHS, ROUNDED_RADIUS_RATIO, export,
+    AnnotationShape, CropRect, CropShape, EditDoc, EditOp, MAX_ANNOTATION_THICKNESS,
+    MAX_STRAIGHTEN_TENTHS, ROUNDED_RADIUS_RATIO, export,
 };
 use mira_core::{decode, fileops, resize, view};
 
@@ -114,7 +115,7 @@ impl EditTool {
     }
 
     pub(crate) fn ready(self) -> bool {
-        matches!(self, EditTool::Crop | EditTool::Rotate)
+        matches!(self, EditTool::Crop | EditTool::Rotate | EditTool::Annotate)
     }
 }
 
@@ -232,6 +233,38 @@ const CROP_SHAPES: [CropShape; 3] = [
     CropShape::Ellipse,
     CropShape::Rounded,
 ];
+
+const ANNOTATION_SHAPES: [AnnotationShape; 2] =
+    [AnnotationShape::Rectangle, AnnotationShape::Ellipse];
+
+const ANNOTATION_COLORS: [(&str, [u8; 4]); 6] = [
+    ("红", [232, 64, 58, 255]),
+    ("橙", [243, 156, 18, 255]),
+    ("黄", [247, 203, 55, 255]),
+    ("绿", [39, 174, 96, 255]),
+    ("蓝", [43, 108, 255, 255]),
+    ("黑", [30, 31, 34, 255]),
+];
+
+const ANNOTATION_WIDTHS: [u32; 4] = [4, 8, 16, 32];
+
+fn annotation_shape_label(shape: AnnotationShape) -> &'static str {
+    match shape {
+        AnnotationShape::Rectangle => "矩形",
+        AnnotationShape::Ellipse => "椭圆",
+    }
+}
+
+fn annotation_shape_id(shape: AnnotationShape) -> &'static str {
+    match shape {
+        AnnotationShape::Rectangle => "annotate-shape-rectangle",
+        AnnotationShape::Ellipse => "annotate-shape-ellipse",
+    }
+}
+
+fn annotation_color(color: [u8; 4]) -> Hsla {
+    Hsla::from(gpui::rgba(u32::from_be_bytes(color)))
+}
 
 /// 输出尺寸预设：标签、宽、高。
 const RESIZE_PRESETS: [(&str, u32, u32); 4] = [
@@ -437,6 +470,11 @@ pub(crate) struct EditSession {
     crop_drag: Option<CropDrag>,
     crop_aspect: CropAspect,
     crop_shape: CropShape,
+    annotate_shape: AnnotationShape,
+    annotate_color: [u8; 4],
+    annotate_thickness: u32,
+    annotate_rect: Option<CropRectF>,
+    annotate_drag: Option<(f32, f32)>,
     straighten_angle: f32,
     straighten_input: Option<Entity<TextInput>>,
     resize_width: u32,
@@ -462,6 +500,11 @@ impl EditSession {
             crop_drag: None,
             crop_aspect: CropAspect::Free,
             crop_shape: CropShape::Rectangle,
+            annotate_shape: AnnotationShape::Rectangle,
+            annotate_color: ANNOTATION_COLORS[0].1,
+            annotate_thickness: 16,
+            annotate_rect: None,
+            annotate_drag: None,
             straighten_angle: 0.0,
             straighten_input: None,
             resize_width: width,
@@ -672,7 +715,7 @@ impl Viewer {
                 match prepared {
                     Ok(rgba) => {
                         editor.texture =
-                            Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])));
+                            Some(Arc::new(crate::render_image_from_rgba(rgba)));
                     }
                     Err(error) => {
                         viewer.toast = Some(error.to_string());
@@ -743,6 +786,8 @@ impl Viewer {
             editor.tool = tool;
             editor.crop = None;
             editor.crop_drag = None;
+            editor.annotate_rect = None;
+            editor.annotate_drag = None;
         }
         if tool == EditTool::Crop && editor.crop.is_none() {
             let bounds = editor.dimensions();
@@ -814,6 +859,8 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.annotate_rect = None;
+                editor.annotate_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -860,6 +907,63 @@ impl Viewer {
         if let Some(editor) = self.editor.as_mut() {
             editor.crop_shape = shape;
         }
+        cx.notify();
+    }
+
+    fn set_annotate_shape(&mut self, shape: AnnotationShape, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.annotate_shape = shape;
+        }
+        cx.notify();
+    }
+
+    fn set_annotate_color(&mut self, color: [u8; 4], cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.annotate_color = color;
+        }
+        cx.notify();
+    }
+
+    fn set_annotate_thickness(&mut self, thickness: u32, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.annotate_thickness = thickness.clamp(1, MAX_ANNOTATION_THICKNESS);
+        }
+        cx.notify();
+    }
+
+    fn apply_annotation(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(selection) = editor.annotate_rect else {
+            self.toast = Some("请先在图上框选标注区域".to_owned());
+            cx.notify();
+            return;
+        };
+        let dimensions = editor.doc.dimensions();
+        let Some(rect) = CropRect::from_f32(
+            selection.x,
+            selection.y,
+            selection.width,
+            selection.height,
+            dimensions,
+        ) else {
+            self.toast = Some("标注区域无效".to_owned());
+            cx.notify();
+            return;
+        };
+        let shape = editor.annotate_shape;
+        let color = editor.annotate_color;
+        let thickness = editor.annotate_thickness;
+        self.apply_edit_op(
+            EditOp::AnnotateShape {
+                rect,
+                shape,
+                color,
+                thickness,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1063,6 +1167,8 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.annotate_rect = None;
+                editor.annotate_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -1081,6 +1187,8 @@ impl Viewer {
             Ok(()) => {
                 editor.crop = None;
                 editor.crop_drag = None;
+                editor.annotate_rect = None;
+                editor.annotate_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
@@ -1290,6 +1398,18 @@ impl Viewer {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if editor.tool == EditTool::Annotate {
+            editor.annotate_drag = Some(image_point);
+            editor.annotate_rect = Some(CropRectF {
+                x: image_point.0,
+                y: image_point.1,
+                width: 0.0,
+                height: 0.0,
+            });
+            self.toast = None;
+            cx.notify();
+            return;
+        }
         if editor.tool != EditTool::Crop {
             self.drag_last = Some(point);
             self.toast = None;
@@ -1339,7 +1459,15 @@ impl Viewer {
         };
 
         if let Some(editor) = self.editor.as_mut() {
-            if let Some(drag) = editor.crop_drag {
+            if let Some(start) = editor.annotate_drag {
+                let current = geom.screen_to_image_clamped(now);
+                let bounds = (
+                    editor.doc.width() as f32,
+                    editor.doc.height() as f32,
+                );
+                editor.annotate_rect = Some(CropRectF::from_points(start, current, bounds));
+                changed = true;
+            } else if let Some(drag) = editor.crop_drag {
                 let current = geom.screen_to_image_clamped(now);
                 let bounds = (
                     editor.doc.width() as f32,
@@ -1445,6 +1573,15 @@ impl Viewer {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if editor.annotate_drag.take().is_some() {
+            if editor
+                .annotate_rect
+                .map(CropRectF::is_tiny)
+                .unwrap_or(true)
+            {
+                editor.annotate_rect = None;
+            }
+        }
         editor.crop_drag = None;
         if editor.crop.map(CropRectF::is_tiny).unwrap_or(false) {
             editor.crop = None;
@@ -1651,6 +1788,7 @@ impl Viewer {
         let editor_ready = self.editor.is_some();
         let canvas_layer = self.render_edit_canvas(palette, cx);
         let crop_layer = self.render_crop_overlay(palette);
+        let annotate_layer = self.render_annotate_overlay();
 
         let root = div()
             .id("edit-root")
@@ -1672,6 +1810,7 @@ impl Viewer {
             .on_click(cx.listener(Self::on_click))
             .child(canvas_layer)
             .children(crop_layer)
+            .children(annotate_layer)
             .children(self.render_edit_loading(palette))
             .child(self.render_edit_rail(palette, cx))
             .child(self.render_edit_global_bar(palette, window, cx))
@@ -1789,7 +1928,7 @@ impl Viewer {
             .w(px(canvas_w))
             .h(px(canvas_h))
             .overflow_hidden()
-            .cursor(if editor.tool == EditTool::Crop {
+            .cursor(if matches!(editor.tool, EditTool::Crop | EditTool::Annotate) {
                 CursorStyle::Crosshair
             } else {
                 CursorStyle::OpenHand
@@ -1982,6 +2121,9 @@ impl Viewer {
             .unwrap_or(EditTool::Crop);
         if tool == EditTool::Rotate {
             return self.render_rotate_inspector_content(palette, cx);
+        }
+        if tool == EditTool::Annotate {
+            return self.render_annotate_inspector(palette, cx);
         }
         let crop = self.editor.as_ref().and_then(|editor| editor.crop);
         let dimensions = self
@@ -2190,6 +2332,167 @@ impl Viewer {
             .flex_1()
             .overflow_y_scroll()
             .into_any_element()
+    }
+
+    fn render_annotate_inspector(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let active_shape = editor.annotate_shape;
+        let active_color = editor.annotate_color;
+        let active_width = editor.annotate_thickness;
+        let can_apply = editor
+            .annotate_rect
+            .map(|rect| !rect.is_tiny())
+            .unwrap_or(false);
+        let section_label = |text: &'static str, palette: Palette| {
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.muted))
+                .child(text)
+        };
+
+        let mut body = div().flex().flex_col().gap(px(10.)).p(px(12.));
+        body = body.child(section_label("形状", palette));
+        let mut shapes = div().flex().gap(px(6.));
+        for shape in ANNOTATION_SHAPES {
+            let active = shape == active_shape;
+            shapes = shapes.child(
+                div()
+                    .id(annotation_shape_id(shape))
+                    .flex_1()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if active {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(11.))
+                    .text_color(rgb(if active { palette.accent } else { palette.muted }))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+                    .child(annotation_shape_label(shape))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotate_shape(shape, cx);
+                    })),
+            );
+        }
+        body = body.child(shapes);
+
+        body = body.child(section_label("颜色", palette));
+        let mut colors = div().flex().gap(px(7.));
+        for &(label, color) in &ANNOTATION_COLORS {
+            let active = color == active_color;
+            colors = colors.child(
+                div()
+                    .id(label)
+                    .w(px(30.))
+                    .h(px(24.))
+                    .rounded(px(5.))
+                    .bg(annotation_color(color))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.border_color(rgb(palette.accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotate_color(color, cx);
+                    })),
+            );
+        }
+        body = body.child(colors);
+
+        body = body.child(section_label("粗细", palette));
+        let mut widths = div().flex().gap(px(6.));
+        for width in ANNOTATION_WIDTHS {
+            let active = width == active_width;
+            widths = widths.child(
+                div()
+                    .id(if width == 4 {
+                        "annotate-width-4"
+                    } else if width == 8 {
+                        "annotate-width-8"
+                    } else if width == 16 {
+                        "annotate-width-16"
+                    } else {
+                        "annotate-width-32"
+                    })
+                    .flex_1()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if active {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(10.))
+                    .text_color(rgb(if active { palette.accent } else { palette.muted }))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(tint(palette.panel_border, 0.5)))
+                    .child(width.to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotate_thickness(width, cx);
+                    })),
+            );
+        }
+        body = body.child(widths);
+
+        body = body.child(
+            div()
+                .id("annotate-apply")
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .bg(if can_apply {
+                    Hsla::from(rgb(palette.accent))
+                } else {
+                    tint(palette.panel_border, 0.55)
+                })
+                .text_size(px(11.))
+                .text_color(if can_apply {
+                    gpui::white()
+                } else {
+                    Hsla::from(rgb(palette.faint))
+                })
+                .cursor(if can_apply {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::Arrow
+                })
+                .child("应用标注")
+                .on_click(cx.listener(|this, _, _, cx| this.apply_annotation(cx))),
+        );
+
+        body.into_any_element()
     }
 
     fn render_rotate_inspector_content(
@@ -3094,6 +3397,55 @@ impl Viewer {
                 )
                 .into_any_element()
         })
+    }
+
+    fn render_annotate_overlay(&self) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        if editor.tool != EditTool::Annotate {
+            return None;
+        }
+        let rect = editor.annotate_rect?;
+        let geom = self.edit_geom()?;
+        if geom.scale <= 0.0 || rect.is_tiny() {
+            return None;
+        }
+        let (sel_x, sel_y) = geom.image_to_screen((rect.x, rect.y));
+        let sel_w = rect.width * geom.scale;
+        let sel_h = rect.height * geom.scale;
+        if sel_w < 1.0 || sel_h < 1.0 {
+            return None;
+        }
+        let shape = match editor.annotate_shape {
+            AnnotationShape::Rectangle => CropShape::Rectangle,
+            AnnotationShape::Ellipse => CropShape::Ellipse,
+        };
+        let color = annotation_color(editor.annotate_color);
+        let thickness = (editor.annotate_thickness as f32 * geom.scale).max(1.5);
+        let selection_rect = (sel_x, sel_y, sel_w, sel_h);
+        Some(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .size_full()
+                .child(
+                    canvas(
+                        move |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(path) =
+                                shape_outline_path(shape, selection_rect, thickness)
+                            {
+                                window.paint_path(path, color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full(),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_crop_overlay(&self, _palette: Palette) -> Option<AnyElement> {

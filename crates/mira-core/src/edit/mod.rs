@@ -72,6 +72,13 @@ pub enum CropShape {
     Rounded,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationShape {
+    #[default]
+    Rectangle,
+    Ellipse,
+}
+
 /// 一次可撤销的编辑操作。坐标相对于执行该操作时的图像。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EditOp {
@@ -86,6 +93,13 @@ pub enum EditOp {
     Straighten { angle_tenths: i32 },
     /// 输出尺寸（像素）。不锁比例时允许非等比缩放。
     Resize { width: u32, height: u32 },
+    /// 在图上画一个矩形/椭圆描边。
+    AnnotateShape {
+        rect: CropRect,
+        shape: AnnotationShape,
+        color: [u8; 4],
+        thickness: u32,
+    },
 }
 
 /// 输出图允许的最大像素数，避免误输入把内存打爆。
@@ -212,6 +226,86 @@ fn straighten(image: &RgbaImage, angle_tenths: i32) -> Result<RgbaImage> {
     Ok(out)
 }
 
+/// 标注线宽上限（像素）。
+pub const MAX_ANNOTATION_THICKNESS: u32 = 128;
+
+fn blend_pixel(dst: &mut Rgba<u8>, src: [u8; 4]) {
+    let sa = u32::from(src[3]);
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        *dst = Rgba(src);
+        return;
+    }
+    let da = u32::from(dst[3]);
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a == 0 {
+        return;
+    }
+    let mut out = [0u8; 4];
+    for channel in 0..3 {
+        let s = u32::from(src[channel]) * sa;
+        let d = u32::from(dst[channel]) * da * (255 - sa) / 255;
+        out[channel] = ((s + d) / out_a).min(255) as u8;
+    }
+    out[3] = out_a as u8;
+    *dst = Rgba(out);
+}
+
+fn annotate_shape(
+    image: &RgbaImage,
+    rect: CropRect,
+    shape: AnnotationShape,
+    color: [u8; 4],
+    thickness: u32,
+) -> Result<RgbaImage> {
+    if !rect.fits((image.width(), image.height())) {
+        return Err(Error::Edit("标注区域超出图像".to_owned()));
+    }
+    if thickness == 0 || thickness > MAX_ANNOTATION_THICKNESS {
+        return Err(Error::Edit(format!(
+            "标注线宽需要在 1–{} 像素之间",
+            MAX_ANNOTATION_THICKNESS
+        )));
+    }
+    let mut out = image.clone();
+    let left = rect.x as f32;
+    let top = rect.y as f32;
+    let width = rect.width as f32;
+    let height = rect.height as f32;
+    let right = left + width;
+    let bottom = top + height;
+    let t = thickness as f32;
+    let cx = left + width * 0.5;
+    let cy = top + height * 0.5;
+    let rx = width * 0.5;
+    let ry = height * 0.5;
+    let inner = 1.0 - t / rx.min(ry);
+
+    for y in rect.y..rect.y + rect.height {
+        for x in rect.x..rect.x + rect.width {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let border = match shape {
+                AnnotationShape::Rectangle => {
+                    px < left + t || px > right - t || py < top + t || py > bottom - t
+                }
+                AnnotationShape::Ellipse => {
+                    let nx = (px - cx) / rx;
+                    let ny = (py - cy) / ry;
+                    let d = (nx * nx + ny * ny).sqrt();
+                    d <= 1.0 && d >= inner.max(0.0)
+                }
+            };
+            if border {
+                blend_pixel(out.get_pixel_mut(x, y), color);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl EditOp {
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
         match self {
@@ -254,6 +348,12 @@ impl EditOp {
             EditOp::FlipHorizontal => Ok(imageops::flip_horizontal(image)),
             EditOp::FlipVertical => Ok(imageops::flip_vertical(image)),
             EditOp::Straighten { angle_tenths } => straighten(image, angle_tenths),
+            EditOp::AnnotateShape {
+                rect,
+                shape,
+                color,
+                thickness,
+            } => annotate_shape(image, rect, shape, color, thickness),
             EditOp::Resize { width, height } => {
                 if width == 0 || height == 0 {
                     return Err(Error::Edit("目标尺寸必须大于 0".to_owned()));
@@ -440,6 +540,58 @@ mod tests {
         let image = sample(10, 10);
         let result = EditOp::Straighten { angle_tenths: 601 }.apply(&image);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rectangle_annotation_draws_only_the_border() {
+        let image = sample(20, 20);
+        let out = EditOp::AnnotateShape {
+            rect: CropRect::new(2, 2, 10, 10).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 2,
+        }
+        .apply(&image)
+        .unwrap();
+        assert_eq!(out.get_pixel(3, 7)[0], 255);
+        assert_eq!(out.get_pixel(7, 7), image.get_pixel(7, 7));
+        assert_eq!(out.get_pixel(1, 1), image.get_pixel(1, 1));
+        assert_eq!(out.get_pixel(13, 7), image.get_pixel(13, 7));
+    }
+
+    #[test]
+    fn ellipse_annotation_keeps_the_center_and_corners() {
+        let image = sample(20, 20);
+        let out = EditOp::AnnotateShape {
+            rect: CropRect::new(0, 0, 20, 20).unwrap(),
+            shape: AnnotationShape::Ellipse,
+            color: [0, 0, 255, 255],
+            thickness: 3,
+        }
+        .apply(&image)
+        .unwrap();
+        assert_eq!(out.get_pixel(10, 0)[2], 255);
+        assert_eq!(out.get_pixel(10, 10), image.get_pixel(10, 10));
+        assert_eq!(out.get_pixel(0, 0), image.get_pixel(0, 0));
+    }
+
+    #[test]
+    fn annotation_rejects_out_of_bounds_and_invalid_thickness() {
+        let image = sample(10, 10);
+        let out_of_bounds = EditOp::AnnotateShape {
+            rect: CropRect::new(9, 9, 4, 4).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 2,
+        };
+        assert!(out_of_bounds.apply(&image).is_err());
+        let zero_thickness = EditOp::AnnotateShape {
+            rect: CropRect::new(1, 1, 4, 4).unwrap(),
+            shape: AnnotationShape::Rectangle,
+            color: [255, 0, 0, 255],
+            thickness: 0,
+        };
+        assert!(zero_thickness.apply(&image).is_err());
     }
 
     #[test]
