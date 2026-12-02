@@ -1417,6 +1417,17 @@ impl Viewer {
                 if existing.is_none() {
                     self.rotate_free_op_index = Some(editor.doc.op_count().saturating_sub(1));
                 }
+                editor.crop = None;
+                editor.crop_drag = None;
+                editor.crop_input = None;
+                editor.mosaic_input = None;
+                editor.text_edit = None;
+                editor.annotate_rect = None;
+                editor.annotate_drag = None;
+                editor.annotate_points.clear();
+                editor.mosaic_rect = None;
+                editor.mosaic_drag = None;
+                editor.mosaic_points.clear();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => {
@@ -2469,6 +2480,7 @@ impl Viewer {
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
         self.watermark_op_index = None;
         self.rotate_free_op_index = None;
+        self.rotate_angle = 0;
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -2496,6 +2508,7 @@ impl Viewer {
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
         self.watermark_op_index = None;
         self.rotate_free_op_index = None;
+        self.rotate_angle = 0;
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
