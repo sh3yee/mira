@@ -43,13 +43,13 @@ pub const DARK: Palette = Palette {
 };
 
 pub const LIGHT: Palette = Palette {
-    // WPS 看图基线：灰壳 + 白色浮层 + #2B6CFF 主色。
+    // WPS 图片基线：灰壳 + 白色浮层 + #495BF7 主色。
     bg: 0xF2F4F5,
-    text: 0x1F2329,
+    text: 0x1A1A1A,
     muted: 0x646A73,
-    faint: 0x8F959E,
-    accent: 0x2B6CFF,
-    panel: 0xFFFFFF,
+    faint: 0x8A8A8A,
+    accent: 0x495BF7,
+    panel: 0xFEFEFE,
     panel_border: 0xE5E7EB,
     error_text: 0xC0392B,
     toast_bg: 0xFDECEC,
