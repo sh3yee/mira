@@ -5,7 +5,7 @@
 
 pub mod export;
 
-use image::{RgbaImage, imageops};
+use image::{Rgba, RgbaImage, imageops};
 
 use crate::{Error, Result};
 
@@ -82,6 +82,8 @@ pub enum EditOp {
     Rotate90 { clockwise: bool },
     FlipHorizontal,
     FlipVertical,
+    /// 拉直：顺时针旋转（单位 0.1°），并自动裁到无空白角的最大内接画幅。
+    Straighten { angle_tenths: i32 },
     /// 输出尺寸（像素）。不锁比例时允许非等比缩放。
     Resize { width: u32, height: u32 },
 }
@@ -134,6 +136,82 @@ fn apply_shape_mask(image: &mut RgbaImage, shape: CropShape) {
     }
 }
 
+/// 最大拉直角度（0.1° 单位）。
+pub const MAX_STRAIGHTEN_TENTHS: i32 = 600;
+
+fn bilinear(image: &RgbaImage, x: f32, y: f32) -> Rgba<u8> {
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 || x < 0.0 || y < 0.0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    let max_x = width.saturating_sub(1) as f32;
+    let max_y = height.saturating_sub(1) as f32;
+    if x > max_x || y > max_y {
+        return Rgba([0, 0, 0, 0]);
+    }
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let p00 = image.get_pixel(x0, y0);
+    let p10 = image.get_pixel(x1, y0);
+    let p01 = image.get_pixel(x0, y1);
+    let p11 = image.get_pixel(x1, y1);
+    let mut out = [0u8; 4];
+    for channel in 0..4 {
+        let top = f32::from(p00[channel]) * (1.0 - tx) + f32::from(p10[channel]) * tx;
+        let bottom = f32::from(p01[channel]) * (1.0 - tx) + f32::from(p11[channel]) * tx;
+        out[channel] = (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    Rgba(out)
+}
+
+/// 把图片顺时针旋转 `angle_tenths / 10` 度，并裁到没有空白角的最大同比例画幅。
+fn straighten(image: &RgbaImage, angle_tenths: i32) -> Result<RgbaImage> {
+    if angle_tenths.abs() > MAX_STRAIGHTEN_TENTHS {
+        return Err(Error::Edit(format!(
+            "拉直角度超过 ±{}°",
+            MAX_STRAIGHTEN_TENTHS / 10
+        )));
+    }
+    if angle_tenths == 0 {
+        return Ok(image.clone());
+    }
+    let width = image.width() as f32;
+    let height = image.height() as f32;
+    if width == 0.0 || height == 0.0 {
+        return Err(Error::Edit("图像尺寸为 0".to_owned()));
+    }
+    let theta = angle_tenths as f32 / 10.0 * std::f32::consts::PI / 180.0;
+    let cos = theta.cos();
+    let sin = theta.sin();
+    let abs_cos = cos.abs();
+    let abs_sin = sin.abs();
+    let scale = (width / (width * abs_cos + height * abs_sin))
+        .min(height / (width * abs_sin + height * abs_cos))
+        .clamp(0.0, 1.0);
+    let out_width = ((width * scale).round() as u32).max(1);
+    let out_height = ((height * scale).round() as u32).max(1);
+    let mut out = RgbaImage::new(out_width, out_height);
+    let src_cx = width * 0.5;
+    let src_cy = height * 0.5;
+    let dst_cx = out_width as f32 * 0.5;
+    let dst_cy = out_height as f32 * 0.5;
+    for y in 0..out_height {
+        for x in 0..out_width {
+            let dx = x as f32 + 0.5 - dst_cx;
+            let dy = y as f32 + 0.5 - dst_cy;
+            let sx = src_cx + dx * cos + dy * sin;
+            let sy = src_cy - dx * sin + dy * cos;
+            out.put_pixel(x, y, bilinear(image, sx, sy));
+        }
+    }
+    Ok(out)
+}
+
 impl EditOp {
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
         match self {
@@ -175,6 +253,7 @@ impl EditOp {
             }),
             EditOp::FlipHorizontal => Ok(imageops::flip_horizontal(image)),
             EditOp::FlipVertical => Ok(imageops::flip_vertical(image)),
+            EditOp::Straighten { angle_tenths } => straighten(image, angle_tenths),
             EditOp::Resize { width, height } => {
                 if width == 0 || height == 0 {
                     return Err(Error::Edit("目标尺寸必须大于 0".to_owned()));
@@ -342,6 +421,25 @@ mod tests {
         assert!(out.get_pixel(0, 0)[3] < 255);
         assert!(out.get_pixel(19, 9)[3] < 255);
         assert_eq!(out.get_pixel(10, 5)[3], 255);
+    }
+
+    #[test]
+    fn straighten_shrinks_to_an_inscribed_frame() {
+        let image = sample(40, 30);
+        let out = EditOp::Straighten { angle_tenths: 100 }
+            .apply(&image)
+            .unwrap();
+        assert!(out.width() < 40);
+        assert!(out.height() < 30);
+        assert_eq!(out.get_pixel(0, 0)[3], 255);
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() / 2)[3], 255);
+    }
+
+    #[test]
+    fn straighten_rejects_angles_over_sixty_degrees() {
+        let image = sample(10, 10);
+        let result = EditOp::Straighten { angle_tenths: 601 }.apply(&image);
+        assert!(result.is_err());
     }
 
     #[test]

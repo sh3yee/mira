@@ -13,7 +13,9 @@ use gpui::{
     Window, canvas, div, point, prelude::*, px, rgb, size, svg,
 };
 use image::RgbaImage;
-use mira_core::edit::{CropRect, CropShape, EditDoc, EditOp, ROUNDED_RADIUS_RATIO, export};
+use mira_core::edit::{
+    CropRect, CropShape, EditDoc, EditOp, MAX_STRAIGHTEN_TENTHS, ROUNDED_RADIUS_RATIO, export,
+};
 use mira_core::{decode, fileops, resize, view};
 
 use crate::text_input::TextInput;
@@ -380,6 +382,8 @@ pub(crate) struct EditSession {
     crop_drag: Option<CropDrag>,
     crop_aspect: CropAspect,
     crop_shape: CropShape,
+    straighten_angle: f32,
+    straighten_input: Option<Entity<TextInput>>,
     resize_width: u32,
     resize_height: u32,
     resize_lock: bool,
@@ -402,6 +406,8 @@ impl EditSession {
             crop_drag: None,
             crop_aspect: CropAspect::Free,
             crop_shape: CropShape::Rectangle,
+            straighten_angle: 0.0,
+            straighten_input: None,
             resize_width: width,
             resize_height: height,
             resize_lock: true,
@@ -800,12 +806,113 @@ impl Viewer {
         cx.notify();
     }
 
+    fn begin_straighten_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_resize_input(None, cx);
+        if let Some(input) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.straighten_input.clone())
+        {
+            window.focus(&input.read(cx).focus_handle());
+            return;
+        }
+        let Some(angle) = self.editor.as_ref().map(|editor| editor.straighten_angle) else {
+            return;
+        };
+        let color = Hsla::from(rgb(Palette::for_window(window.appearance()).text));
+        let input = cx.new(|cx| TextInput::new(format!("{angle:.1}"), color, cx));
+        window.focus(&input.read(cx).focus_handle());
+        if let Some(editor) = self.editor.as_mut() {
+            editor.straighten_input = Some(input);
+        }
+        cx.notify();
+    }
+
+    fn commit_straighten_input(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(input) = editor.straighten_input.take() else {
+            return;
+        };
+        let text = input.read(cx).text().trim().to_owned();
+        match text.parse::<f32>() {
+            Ok(value)
+                if value.is_finite()
+                    && value.abs() <= MAX_STRAIGHTEN_TENTHS as f32 / 10.0 =>
+            {
+                editor.straighten_angle = value;
+            }
+            _ => {
+                self.toast = Some(format!(
+                    "请输入 -{} 到 {} 之间的角度",
+                    MAX_STRAIGHTEN_TENTHS / 10,
+                    MAX_STRAIGHTEN_TENTHS / 10
+                ));
+            }
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn cancel_straighten_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.straighten_input.take().is_some() {
+            window.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    fn adjust_straighten(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.commit_straighten_input(None, cx);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.straighten_angle = (editor.straighten_angle + delta)
+                .clamp(
+                    -(MAX_STRAIGHTEN_TENTHS as f32 / 10.0),
+                    MAX_STRAIGHTEN_TENTHS as f32 / 10.0,
+                )
+                .round();
+        }
+        cx.notify();
+    }
+
+    fn apply_straighten(&mut self, cx: &mut Context<Self>) {
+        self.commit_straighten_input(None, cx);
+        let Some(angle) = self.editor.as_ref().map(|editor| editor.straighten_angle) else {
+            return;
+        };
+        if angle.abs() < 0.05 {
+            self.toast = Some("角度未变化".to_owned());
+            cx.notify();
+            return;
+        }
+        let angle_tenths = (angle * 10.0).round() as i32;
+        let before = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.doc.op_count())
+            .unwrap_or(0);
+        self.apply_edit_op(EditOp::Straighten { angle_tenths }, cx);
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.doc.op_count() != before {
+                editor.straighten_angle = 0.0;
+                editor.straighten_input = None;
+            }
+        }
+        cx.notify();
+    }
+
     fn begin_resize_input(
         &mut self,
         field: ResizeField,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_straighten_input(None, cx);
         self.commit_resize_input(None, cx);
         let Some(editor) = self.editor.as_ref() else {
             return;
@@ -1341,6 +1448,19 @@ impl Viewer {
         if self
             .editor
             .as_ref()
+            .and_then(|editor| editor.straighten_input.as_ref())
+            .is_some()
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => self.cancel_straighten_input(window, cx),
+                "enter" => self.commit_straighten_input(Some(window), cx),
+                _ => {}
+            }
+            return;
+        }
+        if self
+            .editor
+            .as_ref()
             .and_then(|editor| editor.resize_input.as_ref())
             .is_some()
         {
@@ -1454,7 +1574,14 @@ impl Viewer {
         cx: &mut Context<Self>,
         palette: Palette,
     ) -> AnyElement {
-        window.focus(&self.focus);
+        let editing_text = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.resize_input.is_some() || editor.straighten_input.is_some())
+            .unwrap_or(false);
+        if !editing_text {
+            window.focus(&self.focus);
+        }
         self.sync_edit_view();
 
         let editor_ready = self.editor.is_some();
@@ -2070,7 +2197,9 @@ impl Viewer {
                 ),
         );
         if rotate_open {
-            body = body.child(rotate_buttons);
+            body = body
+                .child(rotate_buttons)
+                .child(self.render_straighten_row(palette, cx));
         }
         body = body.child(
             div()
@@ -2124,88 +2253,211 @@ impl Viewer {
         }
 
         if resize_open {
-        let lock = editor.resize_lock;
-        let mut lock_row = div()
-            .id("edit-resize-lock")
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor(CursorStyle::PointingHand)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(editor) = this.editor.as_mut() {
-                    editor.resize_lock = !editor.resize_lock;
-                    if editor.resize_lock {
-                        let width = editor.resize_width;
-                        editor.set_resize_value(ResizeField::Width, width);
+            let lock = editor.resize_lock;
+            let mut lock_row = div()
+                .id("edit-resize-lock")
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(editor) = this.editor.as_mut() {
+                        editor.resize_lock = !editor.resize_lock;
+                        if editor.resize_lock {
+                            let width = editor.resize_width;
+                            editor.set_resize_value(ResizeField::Width, width);
+                        }
                     }
-                }
-                cx.notify();
-            }));
-        lock_row = lock_row.child(
-            div()
-                .w(px(14.))
-                .h(px(14.))
+                    cx.notify();
+                }));
+            lock_row = lock_row.child(
+                div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(if lock {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        Hsla::from(rgb(palette.panel_border))
+                    })
+                    .bg(if lock {
+                        tint(palette.accent, 0.14)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_size(px(9.))
+                    .text_color(rgb(palette.accent))
+                    .child(if lock { "✓" } else { "" }),
+            );
+            lock_row = lock_row.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(if lock { palette.text } else { palette.muted }))
+                    .child("锁定比例"),
+            );
+            body = body.child(lock_row);
+
+            let apply_bg = if can_resize {
+                Hsla::from(rgb(palette.accent))
+            } else {
+                tint(palette.panel_border, 0.55)
+            };
+            let apply_text = if can_resize {
+                gpui::white()
+            } else {
+                Hsla::from(rgb(palette.faint))
+            };
+            let apply = div()
+                .id("edit-resize-apply")
+                .h(px(30.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if lock {
-                    Hsla::from(rgb(palette.accent))
+                .rounded(px(5.))
+                .bg(apply_bg)
+                .text_size(px(11.))
+                .text_color(apply_text)
+                .cursor(if can_resize {
+                    CursorStyle::PointingHand
                 } else {
-                    Hsla::from(rgb(palette.panel_border))
+                    CursorStyle::Arrow
                 })
-                .bg(if lock {
-                    tint(palette.accent, 0.14)
-                } else {
-                    Hsla::from(rgb(palette.panel))
-                })
-                .text_size(px(9.))
-                .text_color(rgb(palette.accent))
-                .child(if lock { "✓" } else { "" }),
-        );
-        lock_row = lock_row.child(
-            div()
-                .text_size(px(10.))
-                .text_color(rgb(if lock { palette.text } else { palette.muted }))
-                .child("锁定比例"),
-        );
-        body = body.child(lock_row);
+                .child("应用尺寸")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_resize(window, cx);
+                }));
+            body = body.child(apply);
+        }
 
-        let apply_bg = if can_resize {
-            Hsla::from(rgb(palette.accent))
-        } else {
-            tint(palette.panel_border, 0.55)
+        body.into_any_element()
+    }
+
+    fn render_straighten_row(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
         };
-        let apply_text = if can_resize {
-            gpui::white()
+        let angle = editor.straighten_angle;
+        let active = editor.straighten_input.is_some();
+        let input = editor.straighten_input.clone();
+        let can_apply = active || angle.abs() >= 0.05;
+
+        let field: AnyElement = if let Some(input) = input.filter(|_| active) {
+            div()
+                .flex_1()
+                .h(px(30.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(palette.accent))
+                .bg(rgb(palette.bg))
+                .child(input)
+                .into_any_element()
         } else {
-            Hsla::from(rgb(palette.faint))
+            div()
+                .id("edit-straighten-value")
+                .flex_1()
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(palette.panel_border))
+                .bg(rgb(palette.bg))
+                .text_size(px(11.))
+                .text_color(rgb(palette.text))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|style| style.border_color(rgb(palette.accent)))
+                .child(format!("{angle:+.1}°"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.begin_straighten_input(window, cx);
+                }))
+                .into_any_element()
         };
-        let apply = div()
-            .id("edit-resize-apply")
+
+        let minus = div()
+            .id("edit-straighten-minus")
+            .w(px(24.))
             .h(px(30.))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(5.))
-            .bg(apply_bg)
-            .text_size(px(11.))
-            .text_color(apply_text)
-            .cursor(if can_resize {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::Arrow
-            })
-            .child("应用尺寸")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.apply_resize(window, cx);
-            }));
-        body = body.child(apply);
-        }
+            .border_1()
+            .border_color(rgb(palette.panel_border))
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.border_color(rgb(palette.accent)))
+            .child("−")
+            .on_click(cx.listener(|this, _, _, cx| this.adjust_straighten(-1.0, cx)));
+        let plus = div()
+            .id("edit-straighten-plus")
+            .w(px(24.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(palette.panel_border))
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.border_color(rgb(palette.accent)))
+            .child("+")
+            .on_click(cx.listener(|this, _, _, cx| this.adjust_straighten(1.0, cx)));
 
-        body.into_any_element()
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(28.))
+                    .text_size(px(10.))
+                    .text_color(rgb(palette.muted))
+                    .child("拉直"),
+            )
+            .child(minus)
+            .child(field)
+            .child(plus)
+            .child(
+                div()
+                    .id("edit-straighten-apply")
+                    .w(px(48.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .bg(if can_apply {
+                        Hsla::from(rgb(palette.accent))
+                    } else {
+                        tint(palette.panel_border, 0.55)
+                    })
+                    .text_size(px(10.))
+                    .text_color(if can_apply {
+                        gpui::white()
+                    } else {
+                        Hsla::from(rgb(palette.faint))
+                    })
+                    .cursor(if can_apply {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::Arrow
+                    })
+                    .child("应用")
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_straighten(cx))),
+            )
+            .into_any_element()
     }
 
     fn render_resize_presets(
