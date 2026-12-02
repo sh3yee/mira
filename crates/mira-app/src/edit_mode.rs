@@ -5053,7 +5053,6 @@ impl Viewer {
             "旋转",
             "adjust-rotate",
             self.rotate_section_open,
-            true,
             palette,
             cx,
         ));
@@ -5100,7 +5099,6 @@ impl Viewer {
             "矫正",
             "adjust-straighten",
             self.straighten_section_open,
-            true,
             palette,
             cx,
         ));
@@ -5120,7 +5118,6 @@ impl Viewer {
             "改尺寸",
             "adjust-resize",
             self.resize_section_open,
-            true,
             palette,
             cx,
         ));
@@ -5135,7 +5132,6 @@ impl Viewer {
             "AI扩图",
             "adjust-expand",
             self.ai_expand_open,
-            true,
             palette,
             cx,
         ));
@@ -5343,7 +5339,6 @@ impl Viewer {
         label: &'static str,
         id: &'static str,
         open: bool,
-        vip: bool,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5367,19 +5362,7 @@ impl Viewer {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(palette.text))
                             .child(label),
-                    )
-                    .children(vip.then(|| {
-                        div()
-                            .px(px(4.))
-                            .h(px(14.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.))
-                            .bg(tint(0xF5A623, 0.16))
-                            .text_size(px(8.))
-                            .text_color(rgb(0xB87400))
-                            .child("VIP")
-                    })),
+                    ),
             )
             .child(
                 div()
@@ -5524,18 +5507,6 @@ impl Viewer {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(palette.text))
                                     .child(*title),
-                            )
-                            .child(
-                                div()
-                                    .px(px(4.))
-                                    .h(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(3.))
-                                    .bg(tint(0xF5A623, 0.16))
-                                    .text_size(px(8.))
-                                    .text_color(rgb(0xB87400))
-                                    .child("VIP"),
                             ),
                     )
                     .child(div().text_size(px(10.)).text_color(rgb(palette.faint)).child(*subtitle))
@@ -5576,7 +5547,6 @@ impl Viewer {
                     .cursor(CursorStyle::PointingHand)
                     .hover(|style| style.border_color(rgb(palette.accent)))
                     .child(*label)
-                    .child(div().text_size(px(8.)).text_color(rgb(0xB87400)).child("VIP"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toast = Some("抠图能力待接入".to_owned());
                         cx.notify();
@@ -5877,9 +5847,13 @@ impl Viewer {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(9.))
-                            .text_color(rgb(palette.faint))
-                            .child("VIP"),
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(px(8.))
+                                    .bg(tint(palette.accent, 0.10)),
+                            ),
                     )
                     .child(div().text_size(px(10.)).text_color(rgb(palette.muted)).child(*label))
                     .on_click(cx.listener(|this, _, _, cx| {
