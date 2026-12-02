@@ -1248,14 +1248,14 @@ impl Viewer {
 
         let prev = view_nav_button(
             "view-prev",
-            "‹",
+            "chevron-left",
             self.index > 0,
             palette,
             cx.listener(|this, _, _, cx| this.step(-1, cx)),
         );
         let next = view_nav_button(
             "view-next",
-            "›",
+            "chevron-right",
             self.index + 1 < self.list.len(),
             palette,
             cx.listener(|this, _, _, cx| this.step(1, cx)),
@@ -1288,11 +1288,15 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(13.))
             .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(edit_mode::tint(palette.panel_border, 0.55)))
-            .child("−")
+            .child(
+                svg()
+                    .path(icons::icon_path("window-min"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.text)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.zoom_view(1.0 / 1.25, cx)));
         let zoom_in = div()
             .id("view-zoom-in")
@@ -1302,11 +1306,15 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(13.))
             .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(edit_mode::tint(palette.panel_border, 0.55)))
-            .child("+")
+            .child(
+                svg()
+                    .path(icons::icon_path("plus"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.text)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.zoom_view(1.25, cx)));
         let zoom_label = div()
             .w(px(46.))
@@ -1831,7 +1839,7 @@ impl Render for Viewer {
 
 fn view_nav_button(
     id: &'static str,
-    glyph: &'static str,
+    icon: &'static str,
     enabled: bool,
     palette: Palette,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -1844,7 +1852,6 @@ fn view_nav_button(
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .text_size(px(14.))
         .text_color(rgb(palette.muted));
     if enabled {
         button = button
@@ -1858,7 +1865,14 @@ fn view_nav_button(
     } else {
         button = button.opacity(0.35);
     }
-    button.child(glyph).into_any_element()
+    button
+        .child(
+            svg()
+                .path(icons::icon_path(icon))
+                .size(px(16.))
+                .text_color(rgb(palette.muted)),
+        )
+        .into_any_element()
 }
 
 fn view_window_button(

@@ -142,7 +142,7 @@ impl AddSection {
     fn icon(self) -> &'static str {
         match self {
             AddSection::Annotate => "annotate",
-            AddSection::Material => "insert",
+            AddSection::Material => "material",
             AddSection::Watermark => "watermark",
             AddSection::Mosaic => "mosaic",
         }
@@ -205,19 +205,19 @@ impl AnnotateKind {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    fn icon(self) -> &'static str {
         match self {
-            AnnotateKind::Text => "T",
-            AnnotateKind::Rectangle => "□",
-            AnnotateKind::Ellipse => "○",
-            AnnotateKind::Line => "╱",
-            AnnotateKind::Arrow => "→",
-            AnnotateKind::Brush => "✎",
-            AnnotateKind::Cross => "×",
-            AnnotateKind::Check => "✓",
-            AnnotateKind::Question => "?",
-            AnnotateKind::Number => "①",
-            AnnotateKind::Flag => "⚑",
+            AnnotateKind::Text => "text",
+            AnnotateKind::Rectangle => "rectangle",
+            AnnotateKind::Ellipse => "ellipse",
+            AnnotateKind::Line => "line",
+            AnnotateKind::Arrow => "arrow",
+            AnnotateKind::Brush => "brush",
+            AnnotateKind::Cross => "cross",
+            AnnotateKind::Check => "check",
+            AnnotateKind::Question => "question",
+            AnnotateKind::Number => "number",
+            AnnotateKind::Flag => "flag",
         }
     }
 
@@ -4020,12 +4020,7 @@ impl Viewer {
                             .text_color(rgb(palette.text))
                             .child(section.label()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(palette.faint))
-                            .child(if expanded { "▴" } else { "▾" }),
-                    )
+                    .child(disclosure_icon(expanded, 10., palette.faint))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_add_section(section, cx);
                     })),
@@ -4069,14 +4064,22 @@ impl Viewer {
                 } else {
                     tint(palette.text, 0.035)
                 })
-                .text_size(px(20.))
                 .text_color(rgb(if selected {
                     palette.accent
                 } else {
                     palette.text
                 }))
                 .cursor(CursorStyle::PointingHand)
-                .child(kind.glyph());
+                .child(
+                    svg()
+                        .path(icons::icon_path(kind.icon()))
+                        .size(px(20.))
+                        .text_color(rgb(if selected {
+                            palette.accent
+                        } else {
+                            palette.text
+                        })),
+                );
             if !selected {
                 cell = cell.hover(|style| style.border_color(rgb(palette.accent)));
             }
@@ -4104,7 +4107,12 @@ impl Viewer {
                 .text_color(rgb(palette.text))
                 .cursor(CursorStyle::PointingHand)
                 .hover(|style| style.border_color(rgb(palette.accent)))
-                .child("＋")
+                .child(
+                    svg()
+                        .path(icons::icon_path("plus"))
+                        .size(px(14.))
+                        .text_color(rgb(palette.text)),
+                )
                 .child("上传图片")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.upload_asset(false, cx);
@@ -4192,7 +4200,12 @@ impl Viewer {
                 }))
                 .cursor(CursorStyle::PointingHand);
             if index == 0 {
-                cell = cell.child(div().text_size(px(20.)).child("＋"));
+                cell = cell.child(
+                    svg()
+                        .path(icons::icon_path("plus"))
+                        .size(px(20.))
+                        .text_color(rgb(palette.faint)),
+                );
             }
             cell = cell.child(*label);
             grid = grid.child(cell.on_click(cx.listener(move |this, _, _, cx| {
@@ -4312,7 +4325,7 @@ impl Viewer {
                             .text_size(px(11.))
                             .text_color(rgb(palette.text))
                             .child("微软雅黑")
-                            .child(div().text_size(px(9.)).text_color(rgb(palette.faint)).child("▾")),
+                            .child(disclosure_icon(false, 9., palette.faint)),
                     )
                     .child(
                         div()
@@ -4427,13 +4440,20 @@ impl Viewer {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.))
                     .rounded(px(5.))
                     .border_1()
                     .border_color(rgb(palette.panel_border))
                     .text_size(px(11.))
                     .text_color(rgb(palette.muted))
                     .cursor(CursorStyle::PointingHand)
-                    .child("☆ 收藏当前水印")
+                    .child(
+                        svg()
+                            .path(icons::icon_path("star"))
+                            .size(px(13.))
+                            .text_color(rgb(palette.muted)),
+                    )
+                    .child("收藏当前水印")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toast = Some("已收藏当前水印（本次会话）".to_owned());
                         cx.notify();
@@ -4766,12 +4786,7 @@ impl Viewer {
                         .text_color(rgb(palette.text))
                         .child("裁剪"),
                 )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(rgb(palette.faint))
-                        .child("▴"),
-                ),
+                .child(disclosure_icon(true, 10., palette.faint)),
         );
 
         let mut tabs = div().flex().gap(px(18.)).border_b_1().border_color(rgb(palette.panel_border));
@@ -4913,14 +4928,22 @@ impl Viewer {
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
-                    .text_size(px(12.))
                     .text_color(rgb(if crop_locked {
                         palette.accent
                     } else {
                         palette.faint
                     }))
                     .cursor(CursorStyle::PointingHand)
-                    .child(if crop_locked { "🔗" } else { "⛓" })
+                    .child(
+                        svg()
+                            .path(icons::icon_path(if crop_locked { "link" } else { "unlink" }))
+                            .size(px(14.))
+                            .text_color(rgb(if crop_locked {
+                                palette.accent
+                            } else {
+                                palette.faint
+                            })),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_crop_lock(!crop_locked, cx);
                     }));
@@ -5364,12 +5387,7 @@ impl Viewer {
                             .child(label),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(palette.faint))
-                    .child(if open { "▴" } else { "▾" }),
-            );
+            .child(disclosure_icon(open, 10., palette.faint));
         row = row.on_click(cx.listener(move |this, _, _, cx| {
             match id {
                 "adjust-rotate" => this.rotate_section_open = !this.rotate_section_open,
@@ -5787,9 +5805,17 @@ impl Viewer {
                                 palette.faint
                             }))
                             .child(if is_more {
-                                "⋯".to_owned()
+                                svg()
+                                    .path(icons::icon_path("more"))
+                                    .size(px(16.))
+                                    .text_color(rgb(if selected {
+                                        palette.accent
+                                    } else {
+                                        palette.faint
+                                    }))
+                                    .into_any_element()
                             } else {
-                                String::new()
+                                div().into_any_element()
                             }),
                     )
                     .child(
@@ -6051,12 +6077,7 @@ impl Viewer {
                         .text_color(rgb(palette.muted))
                         .child("旋转与翻转"),
                 )
-                .child(
-                    div()
-                        .text_size(px(9.))
-                        .text_color(rgb(palette.faint))
-                        .child(if rotate_open { "▴" } else { "▾" }),
-                ),
+                .child(disclosure_icon(rotate_open, 9., palette.faint)),
         );
         if rotate_open {
             body = body
@@ -6082,12 +6103,7 @@ impl Viewer {
                         .text_color(rgb(palette.muted))
                         .child("输出尺寸"),
                 )
-                .child(
-                    div()
-                        .text_size(px(9.))
-                        .text_color(rgb(palette.faint))
-                        .child(if resize_open { "▴" } else { "▾" }),
-                ),
+                .child(disclosure_icon(resize_open, 9., palette.faint)),
         );
         if resize_open {
             body = body
@@ -6155,9 +6171,15 @@ impl Viewer {
                     } else {
                         Hsla::from(rgb(palette.panel))
                     })
-                    .text_size(px(9.))
-                    .text_color(rgb(palette.accent))
-                    .child(if lock { "✓" } else { "" }),
+                    .child(if lock {
+                        svg()
+                            .path(icons::icon_path("check"))
+                            .size(px(10.))
+                            .text_color(rgb(palette.accent))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
             );
             lock_row = lock_row.child(
                 div()
@@ -6257,11 +6279,15 @@ impl Viewer {
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(palette.panel_border))
-            .text_size(px(12.))
             .text_color(rgb(palette.muted))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.border_color(rgb(palette.accent)))
-            .child("−")
+            .child(
+                svg()
+                    .path(icons::icon_path("window-min"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.muted)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.adjust_straighten(-1.0, cx)));
         let plus = div()
             .id("edit-straighten-plus")
@@ -6273,11 +6299,15 @@ impl Viewer {
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(palette.panel_border))
-            .text_size(px(12.))
             .text_color(rgb(palette.muted))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.border_color(rgb(palette.accent)))
-            .child("+")
+            .child(
+                svg()
+                    .path(icons::icon_path("plus"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.muted)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.adjust_straighten(1.0, cx)));
 
         div()
@@ -6445,14 +6475,22 @@ impl Viewer {
             } else {
                 rgb(palette.panel_border)
             })
-            .text_size(px(12.))
             .text_color(rgb(if resize_locked {
                 palette.accent
             } else {
                 palette.faint
             }))
             .cursor(CursorStyle::PointingHand)
-            .child(if resize_locked { "🔒" } else { "🔓" })
+            .child(
+                svg()
+                    .path(icons::icon_path(if resize_locked { "lock" } else { "unlock" }))
+                    .size(px(14.))
+                    .text_color(rgb(if resize_locked {
+                        palette.accent
+                    } else {
+                        palette.faint
+                    })),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_resize_lock(!resize_locked, cx);
             }));
@@ -6493,7 +6531,12 @@ impl Viewer {
                     .items_center()
                     .gap(px(6.))
                     .child(field(ResizeField::Width, editor.resize_width, palette, cx))
-                    .child(div().text_size(px(11.)).text_color(rgb(palette.faint)).child("×"))
+                    .child(
+                        svg()
+                            .path(icons::icon_path("cross"))
+                            .size(px(10.))
+                            .text_color(rgb(palette.faint)),
+                    )
                     .child(field(ResizeField::Height, editor.resize_height, palette, cx))
                     .child(lock),
             )
@@ -6755,11 +6798,15 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(13.))
             .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
-            .child("−")
+            .child(
+                svg()
+                    .path(icons::icon_path("window-min"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.text)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.zoom_edit(1.0 / 1.25, cx)));
         let zoom_in = div()
             .id("edit-zoom-in")
@@ -6769,11 +6816,15 @@ impl Viewer {
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(13.))
             .text_color(rgb(palette.text))
             .cursor(CursorStyle::PointingHand)
             .hover(|style| style.bg(tint(palette.panel_border, 0.55)))
-            .child("+")
+            .child(
+                svg()
+                    .path(icons::icon_path("plus"))
+                    .size(px(12.))
+                    .text_color(rgb(palette.text)),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.zoom_edit(1.25, cx)));
         let zoom_label = div()
             .w(px(46.))
@@ -7116,12 +7167,7 @@ impl Viewer {
                         .text_size(px(11.))
                         .text_color(rgb(palette.text))
                         .child("微软雅黑")
-                        .child(
-                            div()
-                                .text_size(px(8.))
-                                .text_color(rgb(palette.faint))
-                                .child("▾"),
-                        ),
+                        .child(disclosure_icon(false, 8., palette.faint)),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)));
             for size in [24u32, 32, 48, 64] {
@@ -7217,7 +7263,7 @@ impl Viewer {
                 .text_color(rgb(palette.text))
                 .cursor(CursorStyle::PointingHand)
                 .child(if active_dashed { "虚线" } else { "实线" })
-                .child(div().text_size(px(8.)).text_color(rgb(palette.faint)).child("▾"))
+                .child(disclosure_icon(false, 8., palette.faint))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_annotate_dashed(!active_dashed, cx);
                 })),
@@ -7265,14 +7311,22 @@ impl Viewer {
                 } else {
                     Hsla::from(rgb(palette.panel))
                 })
-                .text_size(px(12.))
                 .text_color(rgb(if active_fill {
                     palette.accent
                 } else {
                     palette.muted
                 }))
                 .cursor(CursorStyle::PointingHand)
-                .child("▦")
+                .child(
+                    svg()
+                        .path(icons::icon_path("grid"))
+                        .size(px(14.))
+                        .text_color(rgb(if active_fill {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        })),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_annotate_fill(!active_fill, cx);
                 })),
@@ -8015,6 +8069,18 @@ fn window_button(
                 .group_hover(id, move |style| style.text_color(hover_fg)),
         )
         .on_click(listener)
+        .into_any_element()
+}
+
+fn disclosure_icon(open: bool, size: f32, color: u32) -> AnyElement {
+    svg()
+        .path(icons::icon_path(if open {
+            "chevron-up"
+        } else {
+            "chevron-down"
+        }))
+        .size(px(size))
+        .text_color(rgb(color))
         .into_any_element()
 }
 
