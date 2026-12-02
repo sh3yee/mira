@@ -42,6 +42,17 @@ const MAX_TICKS: usize = 40;
 const HEADER_H: f32 = edit_mode::BAR_H;
 const FOOTER_H: f32 = edit_mode::STATUS_H;
 
+/// GPUI 的 `RenderImage` 按 BGRA 解释字节；`image` 解码得到的是 RGBA。
+/// 上传前交换 R/B 并预乘 alpha，否则红蓝会互换（截图里橙色会显示成蓝色）。
+pub(crate) fn render_image_from_rgba(mut rgba: RgbaImage) -> RenderImage {
+    for pixel in rgba.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let premultiply = |channel: u8| ((channel as u16 * a as u16) / 255) as u8;
+        *pixel = image::Rgba([premultiply(b), premultiply(g), premultiply(r), a]);
+    }
+    RenderImage::new(vec![image::Frame::new(rgba)])
+}
+
 /// 性能验收模式：`--bench` 打首帧耗时，`--bench-fps` 连续重绘 3 秒打帧率。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BenchKind {
@@ -272,7 +283,7 @@ fn prepare_initial_texture(
             bench_store_max_ms(&BENCH_TEXTURE_MS, started.elapsed());
             match resized {
                 Ok(rgba) => (
-                    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))),
+                    Some(Arc::new(render_image_from_rgba(rgba))),
                     None,
                     None,
                 ),
@@ -555,7 +566,7 @@ impl Viewer {
                 }
                 match texture {
                     Ok(rgba) => {
-                        let texture = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                        let texture = Arc::new(render_image_from_rgba(rgba));
                         viewer.cache_insert(viewer.path.clone(), texture.clone());
                         viewer.texture = Some(texture);
                         viewer.preload(cx);
@@ -630,7 +641,7 @@ impl Viewer {
                 this.update(cx, |viewer, _cx| {
                     viewer.preloading.remove(&path);
                     if let Ok(rgba) = prepared {
-                        let texture = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                        let texture = Arc::new(render_image_from_rgba(rgba));
                         viewer.cache_insert(path, texture);
                     }
                 })
@@ -2239,4 +2250,23 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn textures_are_uploaded_as_bgra() {
+        let image = RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]));
+        let texture = render_image_from_rgba(image);
+        assert_eq!(texture.as_bytes(0).unwrap(), &[50, 100, 200, 255]);
+    }
+
+    #[test]
+    fn texture_alpha_is_premultiplied() {
+        let image = RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 128]));
+        let texture = render_image_from_rgba(image);
+        assert_eq!(texture.as_bytes(0).unwrap(), &[25, 50, 100, 128]);
+    }
 }
