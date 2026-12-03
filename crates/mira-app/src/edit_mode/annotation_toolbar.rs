@@ -33,7 +33,6 @@ impl Property {
 
     fn columns(self) -> usize {
         match self {
-            Self::StrokeWidth => 3,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 4,
             _ => 1,
         }
@@ -41,10 +40,10 @@ impl Property {
 
     fn width(self) -> f32 {
         match self {
-            Self::Font | Self::ArrowEnds => 156.0,
+            // 字体、字号、线宽、标记大小都用同一宽度，弹出层才能和控件对齐。
+            Self::Font | Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 107.0,
+            Self::ArrowEnds => 156.0,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 156.0,
-            // WPS 字号下拉是 95px 宽的单列列表，加上浮层内边距。
-            Self::FontSize => 107.0,
             _ => 142.0,
         }
     }
@@ -282,7 +281,19 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let open = editor.annotation_picker.is_some_and(|picker| picker.property == property);
-        annotation_control(("annotation-property", property as usize), property.label(), open, palette)
+        let mut control = annotation_control(
+            ("annotation-property", property as usize),
+            property.label(),
+            open,
+            palette,
+        );
+        if matches!(
+            property,
+            Property::Font | Property::FontSize | Property::StrokeWidth | Property::MarkerSize
+        ) {
+            control = control.w(px(property.width()));
+        }
+        control
             .gap(px(5.))
             .px(px(7.))
             .child(label)
@@ -316,16 +327,19 @@ impl Viewer {
         let items = choices(editor, picker.property);
         let columns = picker.property.columns();
         let width = picker.property.width().min((geom.canvas_w - 8.0).max(1.0));
-        let font_size_menu = picker.property == Property::FontSize;
-        let row_height = if font_size_menu { 32.0 } else { 26.0 };
-        let row_gap = if font_size_menu { 4.0 } else { 3.0 };
+        let aligned_menu = matches!(
+            picker.property,
+            Property::Font | Property::FontSize | Property::StrokeWidth | Property::MarkerSize
+        );
+        let row_height = if aligned_menu { 32.0 } else { 26.0 };
+        let row_gap = if aligned_menu { 4.0 } else { 3.0 };
         let rows = items.len().div_ceil(columns) as f32;
         // 12px 是浮层上下内边距。WPS 字号列表没有标题，单列 14 档。
         let height = 12.0 + rows * (row_height + row_gap);
         let max_height = (geom.canvas_h - 18.0).max(1.0);
         let bottom = geom.canvas_y + geom.canvas_h;
         let (x, y) = picker.anchor;
-        let left = (x - 24.0).clamp(geom.canvas_x, geom.canvas_x + geom.canvas_w - width);
+        let left = (x - width * 0.5).clamp(geom.canvas_x, geom.canvas_x + geom.canvas_w - width);
         let height = height.min(max_height);
         let top = if y + 23.0 + height <= bottom {
             y + 23.0
@@ -353,8 +367,8 @@ impl Viewer {
             .h(px(row_height))
             .justify_center()
             .on_click(cx.listener(move |this, _, _, cx| this.apply_annotation_choice(value, cx)));
-            if font_size_menu {
-                // 单列字号列表：左侧勾选，选中项加粗并用主色。
+            if aligned_menu {
+                // 单列对齐菜单：左侧勾选，选中项加粗并用主色。
                 let marker = if is_selected {
                     svg()
                         .path(icons::icon_path("check"))
@@ -364,12 +378,16 @@ impl Viewer {
                 } else {
                     div().w(px(10.)).h(px(10.)).into_any_element()
                 };
+                let label = choice.label;
                 cell = cell
                     .justify_start()
                     .gap(px(8.))
                     .px(px(8.))
-                    .child(marker)
-                    .child(choice.label);
+                    .child(marker);
+                if let Value::Font(_) = value {
+                    cell = cell.font_family(font_family(&label));
+                }
+                cell = cell.child(label);
                 if is_selected {
                     cell = cell
                         .text_color(rgb(palette.accent))
