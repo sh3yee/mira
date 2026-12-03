@@ -16,11 +16,22 @@ cargo build --release -p mira-app
 
 ## 运行
 
-```bash
-target/release/mira.exe <图片路径>
-mira.exe                  # 无参数：弹出系统文件选择框（只列图片），选完直接打开
-mira.exe --version
+在仓库根目录一条命令编译并打开图片：
+
+```powershell
+# cargo run --release -p mira-app -- "C:\Users\she\Pictures\3.png" 
+cargo run --release -p mira-app -- "C:\图片\示例.png"
 ```
+
+已经编译时，可以直接启动：
+
+```powershell
+.\target\release\mira.exe "C:\图片\示例.png"
+.\target\release\mira.exe            # 无参数时弹出图片选择框
+.\target\release\mira.exe --version
+```
+
+代码改动通过进程重启加载。先正常关闭旧窗口，再重新执行同一条 `cargo run` 命令。关闭时，Mira 会提示处理未保存的编辑。
 
 从开始菜单点 Mira 就是无参数启动，会弹文件选择框；双击图片文件则直接进看图窗口。
 

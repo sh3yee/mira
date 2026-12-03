@@ -89,6 +89,32 @@ pub enum AnnotationShape {
     Text,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ArrowEnds {
+    #[default]
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl ArrowEnds {
+    pub fn segments(
+        self,
+        start: (f32, f32),
+        end: (f32, f32),
+        thickness: f32,
+    ) -> impl Iterator<Item = ([(f32, f32); 2], (f32, f32))> {
+        [
+            matches!(self, Self::Start | Self::Both).then_some((end, start)),
+            matches!(self, Self::End | Self::Both).then_some((start, end)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(move |(from, tip)| (arrow_wings(from, tip, thickness), tip))
+    }
+}
+
 /// 一次可撤销的编辑操作。坐标相对于执行该操作时的图像。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditOp {
@@ -123,7 +149,7 @@ pub enum EditOp {
     AnnotateLine {
         start: (u32, u32),
         end: (u32, u32),
-        arrow: bool,
+        ends: ArrowEnds,
         color: [u8; 4],
         thickness: u32,
         dashed: bool,
@@ -1261,6 +1287,35 @@ fn stamp_text_bitmap(out: &mut RgbaImage, temp: &RgbaImage, x: i32, y: i32, angl
     }
 }
 
+const TEXT_BITMAP_PADDING: f32 = 4.0;
+
+fn text_bitmap_dimensions(
+    font: &FontRef<'_>,
+    text: &str,
+    size: u32,
+    style: TextStyle,
+) -> (u32, u32) {
+    let scaled = font.as_scaled(PxScale::from(size as f32));
+    let advance: f32 = text.chars().map(|ch| scaled.h_advance(font.glyph_id(ch))).sum();
+    let italic_width = if style.italic { scaled.ascent() * 0.22 } else { 0.0 };
+    let padding = TEXT_BITMAP_PADDING * 2.0;
+    let width = (advance + padding + italic_width).ceil() as u32;
+    let height = (scaled.ascent() - scaled.descent() + padding).ceil() as u32;
+    (width, height)
+}
+
+/// 测量与实际合成一致的文字大小，无需创建位图。
+pub fn measure_text(
+    font_data: &[u8],
+    font_index: u32,
+    text: &str,
+    size: u32,
+    style: TextStyle,
+) -> Option<(u32, u32)> {
+    let font = FontRef::try_from_slice_and_index(font_data, font_index).ok()?;
+    Some(text_bitmap_dimensions(&font, text, size, style))
+}
+
 /// 把文字栅格化成一块可重复盖印的位图。
 fn rasterize_text(
     font_data: &[u8],
@@ -1281,17 +1336,10 @@ fn rasterize_text(
         .map_err(|_| Error::Edit("字体解析失败".to_owned()))?;
     let scale = PxScale::from(size as f32);
     let scaled = font.as_scaled(scale);
-    let advance: f32 = text
-        .chars()
-        .map(|ch| scaled.h_advance(font.glyph_id(ch)))
-        .sum();
-    let pad = 4.0;
+    let pad = TEXT_BITMAP_PADDING;
     let ascent = scaled.ascent();
-    let descent = scaled.descent();
     let baseline = pad + ascent;
-    let italic_width = if style.italic { ascent * 0.22 } else { 0.0 };
-    let width = (advance + pad * 2.0 + italic_width).ceil() as u32;
-    let height = (ascent - descent + pad * 2.0).ceil() as u32;
+    let (width, height) = text_bitmap_dimensions(&font, text, size, style);
     if u64::from(width) * u64::from(height) > MAX_OUTPUT_PIXELS {
         return Err(Error::Edit("文字过长，请缩短文字或减小字号".to_owned()));
     }
@@ -1331,7 +1379,7 @@ fn rasterize_text(
             draw_line(
                 &mut bitmap,
                 (pad, y),
-                (pad + advance, y),
+                (caret, y),
                 stroke,
                 decoration,
             );
@@ -1481,6 +1529,40 @@ fn blend_image_pixel(image: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
 }
 
 impl EditOp {
+    pub fn translate_annotation(&mut self, (dx, dy): (i32, i32)) -> bool {
+        let translate =
+            |(x, y): (u32, u32)| (x.saturating_add_signed(dx), y.saturating_add_signed(dy));
+        match self {
+            EditOp::AnnotateShape { rect, .. } | EditOp::AnnotationNumber { rect, .. } => {
+                (rect.x, rect.y) = translate((rect.x, rect.y));
+            }
+            EditOp::AnnotateLine { start, end, .. } => {
+                *start = translate(*start);
+                *end = translate(*end);
+            }
+            EditOp::AnnotateStroke { points, .. } => {
+                for point in points {
+                    *point = translate(*point);
+                }
+            }
+            EditOp::Text { x, y, .. } => {
+                *x = x.saturating_add(dx);
+                *y = y.saturating_add(dy);
+            }
+            EditOp::OverlayImage { x, y, .. } => (*x, *y) = translate((*x, *y)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 用和最终合成相同的画法生成透明标注图层。
+    pub fn render_annotation(self, width: u32, height: u32) -> Result<RgbaImage> {
+        if !EditDoc::is_annotation(&self) || u64::from(width) * u64::from(height) > MAX_OUTPUT_PIXELS {
+            return Err(Error::Edit("标注预览超出范围".to_owned()));
+        }
+        self.apply(&RgbaImage::new(width, height))
+    }
+
     fn apply(self, image: &RgbaImage) -> Result<RgbaImage> {
         match self {
             EditOp::Crop(rect) => {
@@ -1538,7 +1620,7 @@ impl EditOp {
             EditOp::AnnotateLine {
                 start,
                 end,
-                arrow,
+                ends,
                 color,
                 thickness,
                 dashed,
@@ -1553,9 +1635,9 @@ impl EditOp {
                 let mut out = image.clone();
                 let [start, end] = [start, end].map(|(x, y)| (x as f32 + 0.5, y as f32 + 0.5));
                 draw_line_dashed(&mut out, start, end, thickness, color, dashed);
-                if arrow {
-                    for wing in arrow_wings(start, end, thickness as f32) {
-                        draw_line(&mut out, wing, end, thickness, color);
+                for (wings, tip) in ends.segments(start, end, thickness as f32) {
+                    for wing in wings {
+                        draw_line(&mut out, wing, tip, thickness, color);
                     }
                 }
                 Ok(out)
@@ -1672,7 +1754,7 @@ const SKIP_REPAIR: usize = 2;
 
 /// 编辑会话。源图始终保留，working 是当前预览/导出结果。
 pub struct EditDoc {
-    source: RgbaImage,
+    source: Arc<RgbaImage>,
     working: RgbaImage,
     ops: Vec<EditOp>,
     redo: Vec<EditOp>,
@@ -1683,7 +1765,7 @@ impl EditDoc {
     pub fn new(source: RgbaImage) -> Self {
         Self {
             working: source.clone(),
-            source,
+            source: Arc::new(source),
             ops: Vec::new(),
             redo: Vec::new(),
             saved_ops: Vec::new(),
@@ -1796,7 +1878,18 @@ impl EditDoc {
     }
 
     pub fn without_mosaic(&self) -> Result<RgbaImage> {
-        self.replay(SKIP_MOSAIC)
+        Self::replay(&self.source, &self.ops, SKIP_MOSAIC, None)
+    }
+
+    /// 快照只持有源图引用和当前操作，在后台恢复未合成目标标注的画布。
+    pub fn annotation_background(
+        &self,
+        index: usize,
+    ) -> Option<impl FnOnce() -> Result<RgbaImage> + use<>> {
+        self.annotation(index)?;
+        let source = self.source.clone();
+        let ops = self.ops.clone();
+        Some(move || Self::replay(&source, &ops, 0, Some(index)))
     }
 
     pub fn apply(&mut self, op: EditOp) -> Result<()> {
@@ -1825,7 +1918,7 @@ impl EditDoc {
                 if !self.has_repair() {
                     return Ok(());
                 }
-                let baseline = self.replay(SKIP_REPAIR)?;
+                let baseline = Self::replay(&self.source, &self.ops, SKIP_REPAIR, None)?;
                 let next = mosaic_preview(&self.working, Some(&baseline), points, *radius, 2)?;
                 if next == self.working {
                     return Ok(());
@@ -1927,14 +2020,19 @@ impl EditDoc {
     }
 
     fn rebuild(&mut self) -> Result<()> {
-        self.working = self.replay(0)?;
+        self.working = Self::replay(&self.source, &self.ops, 0, None)?;
         Ok(())
     }
 
-    fn replay(&self, skip: usize) -> Result<RgbaImage> {
-        let mut active = vec![None; self.ops.len()];
+    fn replay(
+        source: &RgbaImage,
+        ops: &[EditOp],
+        skip: usize,
+        omit_annotation: Option<usize>,
+    ) -> Result<RgbaImage> {
+        let mut active = vec![None; ops.len()];
         let mut skipped_effects = 0;
-        for (index, op) in self.ops.iter().enumerate() {
+        for (index, op) in ops.iter().enumerate() {
             match op {
                 EditOp::RemoveAnnotation { target } => {
                     let slot = active
@@ -1958,12 +2056,15 @@ impl EditDoc {
                 _ => {}
             }
         }
+        if let Some(index) = omit_annotation {
+            active[index] = None;
+        }
         // Each eraser copies from the same history with only its own effect removed.
         // If both tools are used, their baselines can also need the other eraser.
         let mut versions: [Option<RgbaImage>; 4] = std::array::from_fn(|_| None);
         for variant in 0..versions.len() {
             if variant & skip == skip && variant & !(skip | skipped_effects) == 0 {
-                versions[variant] = Some(self.source.clone());
+                versions[variant] = Some(source.clone());
             }
         }
         for op in active.into_iter().flatten() {
@@ -2019,6 +2120,76 @@ mod tests {
     }
 
     #[test]
+    fn annotation_preview_removes_only_the_moving_object_without_editing_history() {
+        let source = RgbaImage::from_pixel(80, 56, Rgba([245, 245, 245, 255]));
+        let mut doc = EditDoc::new(source.clone());
+        let arrow = EditOp::AnnotateLine {
+            start: (13, 16),
+            end: (61, 16),
+            ends: ArrowEnds::End,
+            color: [240, 30, 12, 255],
+            thickness: 4,
+            dashed: false,
+        };
+        doc.apply(arrow.clone()).unwrap();
+        let other = EditOp::AnnotateShape {
+            rect: CropRect::new(47, 9, 19, 18).unwrap(),
+            shape: AnnotationShape::Ellipse,
+            color: [25, 51, 205, 255],
+            thickness: 2,
+            fill: None,
+            dashed: false,
+        };
+        doc.apply(other.clone()).unwrap();
+        let original = doc.working().clone();
+        let background = doc.annotation_background(0).unwrap()().unwrap();
+        assert_eq!(background, other.apply(&source).unwrap());
+        assert_eq!(doc.op_count(), 2);
+        assert_eq!(&original, doc.working());
+
+        // Translate once to a local preview texture, then paint it at the dragged position.
+        let mut sprite = arrow.clone();
+        assert!(sprite.translate_annotation((-10, -4)));
+        let pixels = sprite.render_annotation(58, 28).unwrap();
+        let preview = EditOp::OverlayImage { x: 10, y: 24, pixels: Arc::new(pixels) }
+            .apply(&background)
+            .unwrap();
+        let mut moved = arrow;
+        assert!(moved.translate_annotation((0, 20)));
+        doc.update_annotation(0, moved).unwrap();
+        assert_eq!(doc.working(), &preview);
+        assert_eq!(doc.op_count(), 3);
+        doc.undo().unwrap();
+        assert_eq!(doc.working(), &original);
+    }
+
+    #[test]
+    fn arrow_ends_follow_the_selected_direction() {
+        let source = RgbaImage::from_pixel(80, 40, Rgba([255; 4]));
+        let draw = |ends| EditOp::AnnotateLine {
+            start: (16, 20),
+            end: (64, 20),
+            ends,
+            color: [200, 30, 10, 255],
+            thickness: 4,
+            dashed: false,
+        }.apply(&source).unwrap();
+        let line = draw(ArrowEnds::None);
+        let start = draw(ArrowEnds::Start);
+        let end = draw(ArrowEnds::End);
+        let both = draw(ArrowEnds::Both);
+        let points = |image: &RgbaImage, left| {
+            let (low, high) = if left { (12, 38) } else { (42, 68) };
+            (low..high).any(|x| (8..33).any(|y| image.get_pixel(x, y) != line.get_pixel(x, y)))
+        };
+        assert!(points(&start, true));
+        assert!(!points(&start, false));
+        assert!(!points(&end, true));
+        assert!(points(&end, false));
+        assert!(points(&both, true) && points(&both, false));
+    }
+
+    #[test]
     fn directed_line_supports_both_axes_and_short_reversed_arrows() {
         let source = RgbaImage::from_pixel(48, 48, Rgba([255; 4]));
         for (start, end, changed) in [
@@ -2030,7 +2201,7 @@ mod tests {
             let image = EditOp::AnnotateLine {
                 start,
                 end,
-                arrow: true,
+                ends: ArrowEnds::End,
                 color: [8, 12, 90, 255],
                 thickness: 2,
                 dashed: false,
@@ -2060,7 +2231,7 @@ mod tests {
         let line = EditOp::AnnotateLine {
             start: (4, 20),
             end: (70, 20),
-            arrow: false,
+            ends: ArrowEnds::None,
             color: [255, 40, 50, 255],
             thickness: 2,
             dashed: false,
@@ -2108,7 +2279,7 @@ mod tests {
         let line = |color| EditOp::AnnotateLine {
             start: (8, 12),
             end: (32, 12),
-            arrow: false,
+            ends: ArrowEnds::None,
             color,
             thickness: 2,
             dashed: false,

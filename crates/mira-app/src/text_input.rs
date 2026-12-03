@@ -55,7 +55,9 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_left: Pixels,
     is_selecting: bool,
+    inline: bool,
     /// 跟随主题的文字/光标颜色
     color: Hsla,
 }
@@ -73,13 +75,25 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_left: px(0.),
             is_selecting: false,
+            inline: false,
             color,
         }
     }
 
+    pub(crate) fn inline(initial: String, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(initial, gpui::black(), cx);
+        input.inline = true;
+        input
+    }
+
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -205,7 +219,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_left)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -222,16 +236,7 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
+        byte_offset_from_utf16(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -269,6 +274,19 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
+}
+
+fn byte_offset_from_utf16(text: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
 }
 
 impl EntityInputHandler for TextInput {
@@ -349,8 +367,11 @@ impl EntityInputHandler for TextInput {
         };
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
+            .map(|selected| {
+                let start = byte_offset_from_utf16(new_text, selected.start) + range.start;
+                let end = byte_offset_from_utf16(new_text, selected.end) + range.start;
+                start..end
+            })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         cx.notify();
@@ -365,12 +386,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let left = bounds.left() - self.scroll_left;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(left + last_layout.x_for_index(range.start), bounds.top()),
+            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -382,8 +401,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        assert_eq!(last_layout.text, self.content);
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        if last_layout.text != self.content {
+            return None;
+        }
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_left)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -396,6 +417,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_left: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -446,7 +468,7 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let text_color = input.color;
+        let text_color = if input.inline { style.color } else { input.color };
         let display_text = content;
 
         let run = TextRun {
@@ -454,8 +476,8 @@ impl Element for TextElement {
             font: style.font(),
             color: text_color,
             background_color: None,
-            underline: None,
-            strikethrough: None,
+            underline: style.underline,
+            strikethrough: style.strikethrough,
         };
         let runs = if let Some(marked_range) = input.marked_range.as_ref() {
             vec![
@@ -484,12 +506,19 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let visible_width = (bounds.size.width - px(2.)).max(px(0.));
+        let scroll_left = input
+            .scroll_left
+            .max((cursor_pos - visible_width).max(px(0.)))
+            .min(cursor_pos)
+            .min((line.width - visible_width).max(px(0.)));
+        let left = bounds.left() - scroll_left;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                    point(left + cursor_pos, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     text_color,
@@ -499,8 +528,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     gpui::rgba(0x3b82f655),
                 )),
@@ -508,7 +537,7 @@ impl Element for TextElement {
             )
         };
 
-        PrepaintState { line: Some(line), cursor, selection }
+        PrepaintState { line: Some(line), cursor, selection, scroll_left }
     }
 
     fn paint(
@@ -531,7 +560,8 @@ impl Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
+        let origin = point(bounds.left() - prepaint.scroll_left, bounds.top());
+        line.paint(origin, window.line_height(), window, cx)
             .unwrap();
 
         if focus_handle.is_focused(window)
@@ -543,13 +573,14 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_left = prepaint.scroll_left;
         });
     }
 }
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let input = div()
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
@@ -569,17 +600,19 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .line_height(px(22.))
-            .text_size(px(15.))
-            .text_color(self.color)
-            .child(
+            .on_mouse_move(cx.listener(Self::on_mouse_move));
+        if self.inline {
+            input.w_full().overflow_hidden().child(TextElement { input: cx.entity() })
+        } else {
+            input.line_height(px(22.)).text_size(px(15.)).text_color(self.color).child(
                 div()
                     .h(px(22. + 2. * 2.))
                     .w_full()
+                    .overflow_hidden()
                     .p(px(2.))
                     .child(TextElement { input: cx.entity() }),
             )
+        }
     }
 }
 
