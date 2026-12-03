@@ -40,8 +40,9 @@ impl Property {
 
     fn width(self) -> f32 {
         match self {
-            // 字体、字号、线宽、标记大小都用同一宽度，弹出层才能和控件对齐。
-            Self::Font | Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 107.0,
+            // 字体控件和它的下拉同宽；尺寸类只约束菜单，触发控件按内容自适应。
+            Self::Font => 84.0,
+            Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 84.0,
             Self::ArrowEnds => 156.0,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 156.0,
             _ => 142.0,
@@ -287,10 +288,7 @@ impl Viewer {
             open,
             palette,
         );
-        if matches!(
-            property,
-            Property::Font | Property::FontSize | Property::StrokeWidth | Property::MarkerSize
-        ) {
+        if property == Property::Font {
             control = control.w(px(property.width()));
         }
         control
@@ -381,8 +379,8 @@ impl Viewer {
                 let label = choice.label;
                 cell = cell
                     .justify_start()
-                    .gap(px(8.))
-                    .px(px(8.))
+                    .gap(px(4.))
+                    .px(px(4.))
                     .child(marker);
                 if let Value::Font(_) = value {
                     cell = cell.font_family(font_family(&label));
