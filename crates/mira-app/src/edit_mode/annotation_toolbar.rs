@@ -40,13 +40,12 @@ impl Property {
 
     fn width(self) -> f32 {
         match self {
-            // 字体控件和它的下拉同宽；尺寸类只约束菜单，触发控件按内容自适应。
+            // 所有文字类下拉都与触发控件同宽；颜色是色板，保持独立宽度。
             Self::Font => 84.0,
-            Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 84.0,
+            Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 64.0,
             Self::LineStyle => 64.0,
             Self::ArrowEnds => 86.0,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 156.0,
-            _ => 142.0,
         }
     }
 }
@@ -88,14 +87,8 @@ fn choices(editor: &EditSession, property: Property) -> Vec<Choice> {
                 _ => &[24, 40, 64, 96, 144, 192],
             };
             for &size in sizes {
-                // WPS 字号列表显示 `12px`（无空格）；线宽网格只显示数字。
-                let label = if property == Property::FontSize {
-                    format!("{size}px")
-                } else if property.columns() > 1 {
-                    size.to_string()
-                } else {
-                    format!("{size} px")
-                };
+                // WPS 尺寸列表和触发控件都用 `12px`（无空格）。
+                let label = format!("{size}px");
                 add(label, Value::Size(size));
             }
         }
@@ -187,7 +180,7 @@ impl Viewer {
                 let name = style.text_font.and_then(|i| editor.fonts.get(i)).map_or("字体", |entry| entry.0);
                 row = row
                     .child(self.annotation_field(Property::Font, name, editor, palette, cx))
-                    .child(self.annotation_field(Property::FontSize, format!("{} px", style.text_size), editor, palette, cx))
+                    .child(self.annotation_field(Property::FontSize, format!("{}px", style.text_size), editor, palette, cx))
                     .child(annotation_divider(palette));
                 for (index, (label, help, active)) in [
                     ("B", "加粗", style.text_style.bold),
@@ -220,7 +213,7 @@ impl Viewer {
             AnnotateKind::Rectangle | AnnotateKind::Ellipse | AnnotateKind::Line | AnnotateKind::Arrow => {
                 row = row
                     .child(self.annotation_field(Property::LineStyle, annotation_line_sample(style.dashed, palette), editor, palette, cx))
-                    .child(self.annotation_field(Property::StrokeWidth, format!("{} px", style.thickness), editor, palette, cx));
+                    .child(self.annotation_field(Property::StrokeWidth, format!("{}px", style.thickness), editor, palette, cx));
                 if kind == AnnotateKind::Arrow {
                     row = row.child(self.annotation_field(
                         Property::ArrowEnds, arrow_symbol(style.arrow_ends), editor, palette, cx,
@@ -241,11 +234,11 @@ impl Viewer {
             AnnotateKind::Brush => {
                 row = row
                     .child(annotation_toolbar_icon("brush", palette))
-                    .child(self.annotation_field(Property::StrokeWidth, format!("{} px", style.thickness), editor, palette, cx))
+                    .child(self.annotation_field(Property::StrokeWidth, format!("{}px", style.thickness), editor, palette, cx))
                     .child(self.annotation_field(Property::StrokeColor, annotation_swatch(Some(style.color), palette), editor, palette, cx));
             }
             _ => {
-                let size = style.marker_size.map_or_else(|| "大小".to_owned(), |size| format!("{size} px"));
+                let size = style.marker_size.map_or_else(|| "大小".to_owned(), |size| format!("{size}px"));
                 row = row
                     .child(annotation_toolbar_icon(kind.icon(), palette))
                     .child(self.annotation_field(Property::MarkerSize, size, editor, palette, cx))
@@ -289,7 +282,10 @@ impl Viewer {
             open,
             palette,
         );
-        if property == Property::Font {
+        if !matches!(
+            property,
+            Property::TextColor | Property::StrokeColor | Property::FillColor
+        ) {
             control = control.w(px(property.width()));
         }
         control
@@ -326,15 +322,12 @@ impl Viewer {
         let items = choices(editor, picker.property);
         let columns = picker.property.columns();
         let width = picker.property.width().min((geom.canvas_w - 8.0).max(1.0));
-        let aligned_menu = matches!(
-            picker.property,
-            Property::Font | Property::FontSize | Property::StrokeWidth | Property::MarkerSize
-        );
-        let row_height = if aligned_menu { 32.0 } else { 26.0 };
-        let row_gap = if aligned_menu { 4.0 } else { 3.0 };
+        // WPS 下拉项统一 32px 高、6px 圆角、行间 2px 间隙；文字列表不再做勾选列，
+        // 选中项用整行浅色底，色板选中项则套 2px 主色描边。
+        let row_height = 32.0;
+        let row_gap = if columns > 1 { 4.0 } else { 2.0 };
         let rows = items.len().div_ceil(columns) as f32;
-        // 12px 是浮层上下内边距。WPS 字号列表没有标题，单列 14 档。
-        let height = 12.0 + rows * (row_height + row_gap);
+        let height = 8.0 + rows * row_height + (rows - 1.0).max(0.0) * row_gap;
         let max_height = (geom.canvas_h - 18.0).max(1.0);
         let bottom = geom.canvas_y + geom.canvas_h;
         let (x, y) = picker.anchor;
@@ -347,7 +340,8 @@ impl Viewer {
         };
         let selected = current_value(editor.annotation_style(), picker.property);
         let mut list = div().flex().flex_wrap().gap(px(row_gap));
-        let cell_width = (width - 12.0 - (columns - 1) as f32 * row_gap) / columns as f32;
+        // 8px 内边距 + 左右各 1px 边框；算上边框，4 列才不会被挤到下一行。
+        let cell_width = (width - 10.0 - (columns - 1) as f32 * row_gap) / columns as f32;
         for (index, choice) in items.into_iter().enumerate() {
             let value = choice.value;
             let hint = match value {
@@ -360,50 +354,41 @@ impl Viewer {
             };
             let is_selected = Some(value) == selected;
             let mut cell = annotation_control(
-                ("annotation-choice", index), hint, index == picker.cursor, palette,
+                ("annotation-choice", index), hint, is_selected, palette,
             )
             .w(px(cell_width.max(1.0)))
             .h(px(row_height))
-            .justify_center()
+            .justify_start()
+            .px(px(8.))
             .on_click(cx.listener(move |this, _, _, cx| this.apply_annotation_choice(value, cx)));
-            if aligned_menu {
-                // 单列对齐菜单：左侧勾选，选中项加粗并用主色。
-                let marker = if is_selected {
-                    svg()
-                        .path(icons::icon_path("check"))
-                        .size(px(10.))
-                        .text_color(rgb(palette.accent))
-                        .into_any_element()
+            if is_selected {
+                // WPS 选中行是 10% 黑底 + 主色文字；色板选中项改用外圈描边，不加底色。
+                cell = if matches!(&value, Value::Color(_)) {
+                    cell.bg(gpui::rgba(0x00000000))
                 } else {
-                    div().w(px(10.)).h(px(10.)).into_any_element()
+                    cell.bg(gpui::rgba(0x1A1A1A1A))
                 };
-                let label = choice.label;
-                cell = cell
-                    .justify_start()
-                    .gap(px(4.))
-                    .px(px(4.))
-                    .child(marker);
-                if let Value::Font(_) = value {
-                    cell = cell.font_family(font_family(&label));
-                }
-                cell = cell.child(label);
-                if is_selected {
-                    cell = cell
-                        .text_color(rgb(palette.accent))
-                        .font_weight(gpui::FontWeight::SEMIBOLD);
-                }
             } else {
-                cell = match value {
-                    Value::Color(color) => cell.child(annotation_swatch(color, palette)),
-                    Value::Dashed(dashed) => cell.gap(px(8.)).child(annotation_line_sample(dashed, palette)).child(choice.label),
-                    Value::Ends(ends) => cell.gap(px(8.)).child(arrow_symbol(ends)).child(choice.label),
-                    Value::Font(_) => cell.font_family(font_family(&choice.label)).child(choice.label),
-                    _ => cell.child(choice.label),
-                };
-                if is_selected {
-                    cell = cell.border_1().border_color(tint(palette.accent, 0.55));
-                }
+                cell = cell.hover(|style| style.bg(gpui::rgba(0x1A1A1A0D)));
             }
+            cell = match value {
+                Value::Color(color) => cell
+                    .justify_center()
+                    .px(px(0.))
+                    .child(annotation_palette_swatch(color, is_selected, palette)),
+                Value::Dashed(dashed) => cell
+                    .gap(px(8.))
+                    .child(annotation_line_sample(dashed, palette))
+                    .child(choice.label),
+                Value::Ends(ends) => cell
+                    .gap(px(8.))
+                    .child(arrow_symbol(ends))
+                    .child(choice.label),
+                Value::Font(_) => cell
+                    .font_family(font_family(&choice.label))
+                    .child(choice.label),
+                _ => cell.child(choice.label),
+            };
             list = list.child(cell);
         }
         Some(
@@ -411,10 +396,10 @@ impl Viewer {
                 .occlude()
                 .max_h(px(max_height))
                 .overflow_y_scroll()
-                .p(px(6.))
+                .p(px(4.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(rgb(palette.panel_border))
+                .border_color(gpui::rgba(0x0000001A))
                 .bg(rgb(palette.panel))
                 .shadow_md()
                 .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -486,7 +471,7 @@ fn annotation_control(
     div().id(id)
         .h(px(26.))
         .flex().items_center()
-        .rounded(px(5.))
+        .rounded(px(6.))
         .text_size(px(13.))
         .text_color(rgb(if active { palette.accent } else { palette.text }))
         .bg(tint(palette.accent, if active { 0.10 } else { 0.0 }))
@@ -508,6 +493,25 @@ fn annotation_swatch(color: Option<[u8; 4]>, palette: Palette) -> gpui::Div {
         sample = sample.child(svg().path(icons::icon_path("grid")).size(px(10.)).text_color(rgb(palette.muted)));
     }
     sample
+}
+
+/// WPS 色板里的小色块是 23.5px、圆角 4px；选中时外面再套一圈 2px 主色描边。
+/// 菜单里的色块比触发控件里的 15px 预览大，才更像 WPS 的取色面板。
+fn annotation_palette_swatch(
+    color: Option<[u8; 4]>, selected: bool, palette: Palette,
+) -> gpui::Div {
+    let mut sample = div().size(px(22.)).flex().items_center().justify_center()
+        .rounded(px(4.)).border_1().border_color(tint(palette.text, 0.18));
+    if let Some(color) = color {
+        sample = sample.bg(annotation_color(color));
+    } else {
+        sample = sample.child(svg().path(icons::icon_path("grid")).size(px(13.)).text_color(rgb(palette.muted)));
+    }
+    div().size(px(28.)).flex().items_center().justify_center()
+        .rounded(px(7.)).border_2()
+        .border_color(if selected { rgb(palette.accent) } else { rgb(0xFFFFFF) })
+        .p(px(1.))
+        .child(sample)
 }
 
 fn annotation_toolbar_icon(icon: &'static str, palette: Palette) -> gpui::Div {
