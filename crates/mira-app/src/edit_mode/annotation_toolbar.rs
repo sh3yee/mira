@@ -43,7 +43,8 @@ impl Property {
             // 字体控件和它的下拉同宽；尺寸类只约束菜单，触发控件按内容自适应。
             Self::Font => 84.0,
             Self::FontSize | Self::StrokeWidth | Self::MarkerSize => 84.0,
-            Self::ArrowEnds => 156.0,
+            Self::LineStyle => 64.0,
+            Self::ArrowEnds => 86.0,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 156.0,
             _ => 142.0,
         }
@@ -292,8 +293,8 @@ impl Viewer {
             control = control.w(px(property.width()));
         }
         control
-            .gap(px(5.))
-            .px(px(7.))
+            .gap(px(4.))
+            .px(px(6.))
             .child(label)
             .child(disclosure_icon(open, 9.0, palette.muted))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
