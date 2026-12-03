@@ -1,5 +1,8 @@
 use super::*;
 
+/// WPS 图片编辑器的标准字号档位（含文字默认的 32）。
+const FONT_SIZES: [u32; 14] = [12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 64, 72, 96, 128];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Property {
     Font,
@@ -30,7 +33,7 @@ impl Property {
 
     fn columns(self) -> usize {
         match self {
-            Self::FontSize | Self::StrokeWidth => 3,
+            Self::StrokeWidth => 3,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 4,
             _ => 1,
         }
@@ -40,6 +43,8 @@ impl Property {
         match self {
             Self::Font | Self::ArrowEnds => 156.0,
             Self::TextColor | Self::StrokeColor | Self::FillColor => 156.0,
+            // WPS 字号下拉是 95px 宽的单列列表，加上浮层内边距。
+            Self::FontSize => 107.0,
             _ => 142.0,
         }
     }
@@ -77,12 +82,15 @@ fn choices(editor: &EditSession, property: Property) -> Vec<Choice> {
         }
         Property::FontSize | Property::StrokeWidth | Property::MarkerSize => {
             let sizes: &[u32] = match property {
-                Property::FontSize => &[12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 120, 160],
+                Property::FontSize => &FONT_SIZES,
                 Property::StrokeWidth => &[1, 2, 4, 6, 8, 12, 16, 24, 32],
                 _ => &[24, 40, 64, 96, 144, 192],
             };
             for &size in sizes {
-                let label = if property.columns() > 1 {
+                // WPS 字号列表显示 `12px`（无空格）；线宽网格只显示数字。
+                let label = if property == Property::FontSize {
+                    format!("{size}px")
+                } else if property.columns() > 1 {
                     size.to_string()
                 } else {
                     format!("{size} px")
@@ -308,7 +316,12 @@ impl Viewer {
         let items = choices(editor, picker.property);
         let columns = picker.property.columns();
         let width = picker.property.width().min((geom.canvas_w - 8.0).max(1.0));
-        let height = 32.0 + items.len().div_ceil(columns) as f32 * 29.0;
+        let font_size_menu = picker.property == Property::FontSize;
+        let row_height = if font_size_menu { 32.0 } else { 26.0 };
+        let row_gap = if font_size_menu { 4.0 } else { 3.0 };
+        let rows = items.len().div_ceil(columns) as f32;
+        // 12px 是浮层上下内边距。WPS 字号列表没有标题，单列 14 档。
+        let height = 12.0 + rows * (row_height + row_gap);
         let max_height = (geom.canvas_h - 18.0).max(1.0);
         let bottom = geom.canvas_y + geom.canvas_h;
         let (x, y) = picker.anchor;
@@ -320,8 +333,8 @@ impl Viewer {
             (y - 22.0 - height).max(geom.canvas_y)
         };
         let selected = current_value(editor.annotation_style(), picker.property);
-        let mut list = div().flex().flex_wrap().gap(px(3.));
-        let cell_width = (width - 14.0 - (columns - 1) as f32 * 3.0) / columns as f32;
+        let mut list = div().flex().flex_wrap().gap(px(row_gap));
+        let cell_width = (width - 12.0 - (columns - 1) as f32 * row_gap) / columns as f32;
         for (index, choice) in items.into_iter().enumerate() {
             let value = choice.value;
             let hint = match value {
@@ -332,21 +345,47 @@ impl Viewer {
                     .map_or(picker.property.label(), |entry| entry.0),
                 _ => picker.property.label(),
             };
+            let is_selected = Some(value) == selected;
             let mut cell = annotation_control(
                 ("annotation-choice", index), hint, index == picker.cursor, palette,
             )
             .w(px(cell_width.max(1.0)))
+            .h(px(row_height))
             .justify_center()
             .on_click(cx.listener(move |this, _, _, cx| this.apply_annotation_choice(value, cx)));
-            cell = match value {
-                Value::Color(color) => cell.child(annotation_swatch(color, palette)),
-                Value::Dashed(dashed) => cell.gap(px(8.)).child(annotation_line_sample(dashed, palette)).child(choice.label),
-                Value::Ends(ends) => cell.gap(px(8.)).child(arrow_symbol(ends)).child(choice.label),
-                Value::Font(_) => cell.font_family(font_family(&choice.label)).child(choice.label),
-                _ => cell.child(choice.label),
-            };
-            if Some(value) == selected {
-                cell = cell.border_1().border_color(tint(palette.accent, 0.55));
+            if font_size_menu {
+                // 单列字号列表：左侧勾选，选中项加粗并用主色。
+                let marker = if is_selected {
+                    svg()
+                        .path(icons::icon_path("check"))
+                        .size(px(10.))
+                        .text_color(rgb(palette.accent))
+                        .into_any_element()
+                } else {
+                    div().w(px(10.)).h(px(10.)).into_any_element()
+                };
+                cell = cell
+                    .justify_start()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .child(marker)
+                    .child(choice.label);
+                if is_selected {
+                    cell = cell
+                        .text_color(rgb(palette.accent))
+                        .font_weight(gpui::FontWeight::SEMIBOLD);
+                }
+            } else {
+                cell = match value {
+                    Value::Color(color) => cell.child(annotation_swatch(color, palette)),
+                    Value::Dashed(dashed) => cell.gap(px(8.)).child(annotation_line_sample(dashed, palette)).child(choice.label),
+                    Value::Ends(ends) => cell.gap(px(8.)).child(arrow_symbol(ends)).child(choice.label),
+                    Value::Font(_) => cell.font_family(font_family(&choice.label)).child(choice.label),
+                    _ => cell.child(choice.label),
+                };
+                if is_selected {
+                    cell = cell.border_1().border_color(tint(palette.accent, 0.55));
+                }
             }
             list = list.child(cell);
         }
@@ -375,8 +414,6 @@ impl Viewer {
                         cx.notify();
                     }
                 }))
-                .child(div().px(px(4.)).pb(px(5.)).text_size(px(11.5))
-                    .text_color(rgb(palette.muted)).child(picker.property.label()))
                 .child(list)
                 .into_any_element(),
         )

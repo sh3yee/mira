@@ -7925,21 +7925,6 @@ impl Viewer {
         if style.text_style.strikethrough {
             frame = frame.line_through();
         }
-        if text.is_empty() {
-            frame = frame.child(
-                div()
-                    .absolute()
-                    .left(px(padding + 4.0))
-                    .top(px(((height - 14.0) * 0.5).max(0.0)))
-                    .px(px(3.))
-                    .rounded(px(2.))
-                    .bg(tint(palette.panel, 0.88))
-                    .text_size(px(11.))
-                    .line_height(px(14.))
-                    .text_color(rgb(palette.muted))
-                    .child("输入文字"),
-            );
-        }
         Some(frame.child(edit.input.clone()).into_any_element())
     }
 
