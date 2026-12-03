@@ -1,8 +1,4 @@
-//! Edit 态的骨架与 E0 裁剪工具。
-//!
-//! View 态保持纯图；只有进入 Edit 才出现 32px 全局栏、44px 左轨、右侧检查器
-//! 和 24px 状态条。E0 的目标是把「进入编辑 → 框选裁剪 → 保存 → 回到 View」
-//! 这条链路跑通，其余工具在左轨上留位、标明后续阶段。
+//! 编辑模式的画布交互、工具面板与文件操作。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +11,8 @@ use gpui::{
 use image::RgbaImage;
 use mira_core::edit::{
     AnnotationShape, CropRect, CropShape, EditDoc, EditOp, MAX_ANNOTATION_THICKNESS,
-    MAX_MOSAIC_RADIUS, MAX_STRAIGHTEN_TENTHS, ROUNDED_RADIUS_RATIO, ToneParams, export,
+    MAX_MOSAIC_RADIUS, MAX_STRAIGHTEN_TENTHS, ROUNDED_RADIUS_RATIO, StampBorder, TextStyle,
+    ToneParams, export,
 };
 use mira_core::{decode, fileops, resize, view};
 
@@ -33,8 +30,6 @@ pub(crate) const STATUS_H: f32 = BAR_H;
 const CARD_MARGIN: f32 = 8.0;
 /// 编辑态浮卡与缩放胶囊共用同一个底边距，避免贴底。
 const FLOATING_BOTTOM: f32 = 20.0;
-/// 窗口窄于这个宽度时收起右侧卡片，优先保住画布。
-const INSPECTOR_MIN_WINDOW: f32 = 680.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditMode {
@@ -263,21 +258,6 @@ impl AnnotateKind {
                 | AnnotateKind::Flag
         )
     }
-
-    fn from_shape(shape: AnnotationShape) -> Self {
-        match shape {
-            AnnotationShape::Rectangle => AnnotateKind::Rectangle,
-            AnnotationShape::Ellipse => AnnotateKind::Ellipse,
-            AnnotationShape::Line => AnnotateKind::Line,
-            AnnotationShape::Arrow => AnnotateKind::Arrow,
-            AnnotationShape::Cross => AnnotateKind::Cross,
-            AnnotationShape::Check => AnnotateKind::Check,
-            AnnotationShape::Question => AnnotateKind::Question,
-            AnnotationShape::Number => AnnotateKind::Number,
-            AnnotationShape::Flag => AnnotateKind::Flag,
-            AnnotationShape::Text => AnnotateKind::Text,
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -450,21 +430,48 @@ const WATERMARK_TEMPLATES: [&str; 9] = [
     "内部资料",
     "保密",
     "绝密",
-    "严禁复制",
-    "严禁复制",
-    "严禁复制",
-    "严禁复制",
+    "三角警示",
+    "椭圆印章",
+    "虚线印章",
+    "双线印章",
+];
+
+const STAMP_BORDERS: [StampBorder; 7] = [
+    StampBorder::Ring,
+    StampBorder::DashedRing,
+    StampBorder::Diamond,
+    StampBorder::Triangle,
+    StampBorder::Oval,
+    StampBorder::DashedFrame,
+    StampBorder::DoubleLine,
 ];
 
 const BASIC_FILTERS: [&str; 25] = [
-    "原图", "自然", "暖光", "冷调", "黑白", "褪色", "质感", "ins白", "明亮", "甜美", "日系",
-    "港风", "大海", "阳光", "秋日", "乐园", "强对比", "黑白色", "柔和", "灰度", "鲜艳", "奶油",
-    "美味", "野餐", "更多滤镜",
-];
-
-const CREATIVE_FILTERS: [&str; 15] = [
-    "粘土动画", "水彩手绘", "卡通动漫", "平面插画", "绘本插画", "立体折纸", "铅笔素描",
-    "炫彩油画", "国风水墨", "赛博朋克", "彩色速写", "毕加索", "粉彩绘画", "星辰幻想", "童话故事",
+    "原图",
+    "自然",
+    "暖光",
+    "冷调",
+    "黑白",
+    "褪色",
+    "质感",
+    "ins白",
+    "明亮",
+    "甜美",
+    "日系",
+    "港风",
+    "大海",
+    "阳光",
+    "秋日",
+    "乐园",
+    "强对比",
+    "黑白色",
+    "柔和",
+    "灰度",
+    "鲜艳",
+    "奶油",
+    "美味",
+    "野餐",
+    "更多滤镜",
 ];
 
 const AI_SHORTCUTS: [(&str, &str); 8] = [
@@ -488,8 +495,6 @@ const TEXT_ACTIONS: [(&str, &str); 4] = [
 const CUTOUT_ACTIONS: [&str; 6] = ["抠图形", "抠文字", "抠商品", "抠人像", "手动涂抹", "智能点选"];
 
 const ERASE_MODES: [&str; 4] = ["涂抹", "框选", "圈选", "点选"];
-
-const ERASE_ACTIONS: [&str; 6] = ["去水印", "去手写", "去阴影", "去黑边", "去屏纹", "背景虚化"];
 
 const CLARITY_TYPES: [&str; 4] = ["通用", "文本", "人像", "图纸"];
 
@@ -518,19 +523,25 @@ fn with_alpha(color: [u8; 4], alpha: u8) -> [u8; 4] {
     [color[0], color[1], color[2], alpha]
 }
 
-/// 载入系统里的中文字体，供标注/水印把文字真正画进图像。
-fn load_ui_font() -> Option<Arc<Vec<u8>>> {
-    for path in [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            return Some(Arc::new(bytes));
-        }
-    }
-    None
+const EDIT_FONTS: [(&str, &str); 4] = [
+    ("微软雅黑", "msyh.ttc"),
+    ("宋体", "simsun.ttc"),
+    ("黑体", "simhei.ttf"),
+    ("Segoe UI", "segoeui.ttf"),
+];
+
+fn load_edit_fonts() -> Vec<(&'static str, Arc<Vec<u8>>)> {
+    let directory = std::env::var_os("WINDIR")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("Fonts");
+    EDIT_FONTS
+        .iter()
+        .filter_map(|&(name, filename)| {
+            std::fs::read(directory.join(filename))
+                .ok()
+                .map(|data| (name, Arc::new(data)))
+        })
+        .collect()
 }
 
 /// 输出尺寸预设：标签、宽、高。
@@ -708,15 +719,6 @@ enum ResizeField {
     Height,
 }
 
-impl ResizeField {
-    fn label(self) -> &'static str {
-        match self {
-            ResizeField::Width => "宽",
-            ResizeField::Height => "高",
-        }
-    }
-}
-
 struct ResizeInput {
     field: ResizeField,
     input: Entity<TextInput>,
@@ -736,6 +738,7 @@ struct CropInput {
 struct TextEdit {
     input: Entity<TextInput>,
     anchor: (f32, f32),
+    target: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -768,35 +771,45 @@ pub(crate) struct EditSession {
     crop_preset: usize,
     crop_input: Option<CropInput>,
     crop_lock: bool,
+    crop_unit: ResizeUnit,
     annotate_kind: AnnotateKind,
-    annotate_shape: AnnotationShape,
+    annotate_end: Option<(f32, f32)>,
     annotate_color: [u8; 4],
     annotate_thickness: u32,
     annotate_fill: bool,
     annotate_dashed: bool,
     text_size: u32,
-    text_bold: bool,
+    text_style: TextStyle,
+    text_font: usize,
     annotate_rect: Option<CropRectF>,
     annotate_drag: Option<(f32, f32)>,
     annotate_points: Vec<(f32, f32)>,
     /// 当前选中的标注对象（历史操作下标）；属性条改动会回写到它。
     selected_annotation: Option<usize>,
+    annotation_pick: Option<(usize, (f32, f32))>,
+    annotation_move: Option<((f32, f32), (i32, i32))>,
     text_edit: Option<TextEdit>,
-    font: Option<Arc<Vec<u8>>>,
+    fonts: Vec<(&'static str, Arc<Vec<u8>>)>,
     mosaic_size: u32,
     mosaic_input: Option<Entity<TextInput>>,
     mosaic_mode: BrushMode,
     mosaic_style: usize,
-    mosaic_auto: bool,
     mosaic_block: u32,
-    mosaic_rect: Option<CropRectF>,
-    mosaic_drag: Option<(f32, f32)>,
+    mosaic_hover: Option<(f32, f32)>,
     mosaic_points: Vec<(f32, f32)>,
-    /// 进入马赛克工具时的画布快照，橡皮擦从这里取回原像素。
-    mosaic_baseline: Option<RgbaImage>,
+    mosaic_clear_preview: Option<RgbaImage>,
+    mosaic_preview_texture: Option<Arc<RenderImage>>,
+    mosaic_preview_rendered: usize,
+    preview_pixels: Option<RgbaImage>,
     straighten_angle: f32,
     straighten_input: Option<Entity<TextInput>>,
     clarity_tab: usize,
+    repair_mode: usize,
+    repair_eraser: bool,
+    repair_size: u32,
+    inspector_open: bool,
+    pan_canvas: bool,
+    filter_thumbnails: Vec<Arc<RenderImage>>,
     tone_filter: usize,
     tone_strength: u32,
     tone_brightness: i16,
@@ -811,7 +824,6 @@ pub(crate) struct EditSession {
     resize_lock: bool,
     resize_input: Option<ResizeInput>,
     texture: Option<Arc<RenderImage>>,
-    texture_generation: u64,
     view: view::View,
     fit: bool,
     saved: bool,
@@ -825,7 +837,7 @@ pub(crate) enum WatermarkField {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ToneField {
+pub(crate) enum ToneField {
     Strength,
     Brightness,
     Contrast,
@@ -833,6 +845,15 @@ enum ToneField {
     Temperature,
     Tint,
     Opacity,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SliderId {
+    Mosaic,
+    Repair,
+    Rotate,
+    Watermark(WatermarkField),
+    Tone(ToneField),
 }
 
 impl ToneField {
@@ -889,7 +910,10 @@ impl CropTab {
 
 /// WPS 马赛克样式缩略图；目前用本地块大小生成，后续可替换为在线样式。
 const MOSAIC_STYLES: [u32; 12] = [4, 6, 8, 10, 12, 14, 18, 22, 28, 36, 48, 64];
-
+const MOSAIC_STYLE_LABELS: [&str; 12] = [
+    "4 px", "6 px", "8 px", "10 px", "12 px", "14 px", "18 px", "22 px", "28 px", "36 px", "48 px",
+    "64 px",
+];
 
 impl EditSession {
     fn new(source: RgbaImage) -> Self {
@@ -908,33 +932,44 @@ impl EditSession {
             crop_preset: 0,
             crop_input: None,
             crop_lock: false,
+            crop_unit: ResizeUnit::Px,
             annotate_kind: AnnotateKind::Rectangle,
-            annotate_shape: AnnotationShape::Rectangle,
+            annotate_end: None,
             annotate_color: ANNOTATION_COLORS[0].1,
             text_size: 32,
-            text_bold: false,
-            annotate_thickness: 16,
+            text_style: TextStyle::default(),
+            text_font: 0,
+            annotate_thickness: 4,
             annotate_fill: false,
             annotate_dashed: false,
             annotate_rect: None,
             annotate_drag: None,
             annotate_points: Vec::new(),
             selected_annotation: None,
+            annotation_pick: None,
+            annotation_move: None,
             text_edit: None,
-            font: load_ui_font(),
+            fonts: load_edit_fonts(),
             mosaic_size: 20,
             mosaic_input: None,
             mosaic_mode: BrushMode::Paint,
             mosaic_style: 0,
-            mosaic_auto: false,
             mosaic_block: MOSAIC_STYLES[0],
-            mosaic_rect: None,
-            mosaic_drag: None,
+            mosaic_hover: None,
             mosaic_points: Vec::new(),
-            mosaic_baseline: None,
+            mosaic_clear_preview: None,
+            mosaic_preview_texture: None,
+            mosaic_preview_rendered: 0,
+            preview_pixels: None,
             straighten_angle: 0.0,
             straighten_input: None,
             clarity_tab: 0,
+            repair_mode: 0,
+            repair_eraser: false,
+            repair_size: 20,
+            inspector_open: true,
+            pan_canvas: false,
+            filter_thumbnails: Vec::new(),
             tone_filter: 0,
             tone_strength: 100,
             tone_brightness: 0,
@@ -949,7 +984,6 @@ impl EditSession {
             resize_lock: true,
             resize_input: None,
             texture: None,
-            texture_generation: 0,
             view: view::View {
                 scale: 1.0,
                 offset: (0.0, 0.0),
@@ -959,8 +993,63 @@ impl EditSession {
         }
     }
 
+    fn mosaic_radius(&self) -> u32 {
+        self.mosaic_size.div_ceil(2).clamp(1, MAX_MOSAIC_RADIUS)
+    }
+
+    fn clear_gestures(&mut self) {
+        self.crop_drag = None;
+        self.annotate_rect = None;
+        self.annotate_drag = None;
+        self.annotate_end = None;
+        self.annotate_points.clear();
+        self.annotation_pick = None;
+        self.annotation_move = None;
+        self.mosaic_hover = None;
+        self.mosaic_points.clear();
+        self.mosaic_clear_preview = None;
+    }
+
     fn dimensions(&self) -> (f32, f32) {
         (self.doc.width() as f32, self.doc.height() as f32)
+    }
+
+    fn sync_tone_fields(&mut self) {
+        let params = match self.doc.ops().last() {
+            Some(EditOp::Tone(params)) if self.doc.is_dirty() => *params,
+            _ => ToneParams::default(),
+        };
+        self.tone_filter = params.filter as usize;
+        self.tone_strength = params.strength as u32;
+        self.tone_brightness = params.brightness;
+        self.tone_contrast = params.contrast;
+        self.tone_saturation = params.saturation;
+        self.tone_temperature = params.temperature;
+        self.tone_tint = params.tint;
+        self.tone_opacity = params.opacity as u32;
+    }
+
+    fn prepare_filter_thumbnails(&mut self) {
+        if !self.filter_thumbnails.is_empty() {
+            return;
+        }
+        let sample = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
+            self.doc.working(),
+            156,
+            124,
+        ))
+        .resize_to_fill(78, 62, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+        self.filter_thumbnails = (0..BASIC_FILTERS.len() - 1)
+            .filter_map(|index| {
+                let params = ToneParams {
+                    filter: index as u8,
+                    ..ToneParams::default()
+                };
+                let filtered = mira_core::edit::tone_preview(&sample, &params).ok()?;
+                Some(Arc::new(crate::render_image_from_rgba(filtered)))
+            })
+            .collect();
     }
 
     fn sync_resize_fields(&mut self) {
@@ -1019,6 +1108,13 @@ struct EditGeom {
 }
 
 impl EditGeom {
+    fn contains_canvas(self, point: (f32, f32)) -> bool {
+        point.0 >= self.canvas_x
+            && point.0 < self.canvas_x + self.canvas_w
+            && point.1 >= self.canvas_y
+            && point.1 < self.canvas_y + self.canvas_h
+    }
+
     fn image_x(self) -> f32 {
         self.canvas_x + self.offset_x
     }
@@ -1065,10 +1161,52 @@ impl EditGeom {
     }
 }
 
+fn pixel_point(point: (f32, f32), dimensions: (u32, u32)) -> (u32, u32) {
+    (
+        (point.0.floor() as u32).min(dimensions.0.saturating_sub(1)),
+        (point.1.floor() as u32).min(dimensions.1.saturating_sub(1)),
+    )
+}
+
+fn pixel_points(points: &[(f32, f32)], dimensions: (u32, u32)) -> Vec<(u32, u32)> {
+    let mut pixels: Vec<_> = points.iter().map(|&p| pixel_point(p, dimensions)).collect();
+    pixels.dedup();
+    pixels
+}
+
 /// 标注对象在图片坐标系里的包围盒 (x, y, w, h)。
 fn annotation_bounds(op: &EditOp) -> Option<(f32, f32, f32, f32)> {
     match op {
-        EditOp::AnnotateShape { rect, .. } => Some((
+        EditOp::AnnotateLine {
+            start,
+            end,
+            thickness,
+            arrow,
+            ..
+        } => {
+            let a = (start.0 as f32 + 0.5, start.1 as f32 + 0.5);
+            let b = (end.0 as f32 + 0.5, end.1 as f32 + 0.5);
+            let wings = if *arrow {
+                mira_core::edit::arrow_wings(a, b, *thickness as f32)
+            } else {
+                [a, b]
+            };
+            let (mut left, mut top, mut right, mut bottom) = (a.0, a.1, a.0, a.1);
+            for (x, y) in [b, wings[0], wings[1]] {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x);
+                bottom = bottom.max(y);
+            }
+            let pad = *thickness as f32 * 0.5;
+            Some((
+                left - pad,
+                top - pad,
+                right - left + pad * 2.0,
+                bottom - top + pad * 2.0,
+            ))
+        }
+        EditOp::AnnotateShape { rect, .. } | EditOp::AnnotationNumber { rect, .. } => Some((
             rect.x as f32,
             rect.y as f32,
             rect.width as f32,
@@ -1087,8 +1225,19 @@ fn annotation_bounds(op: &EditOp) -> Option<(f32, f32, f32, f32)> {
                 bottom = bottom.max(*y as f32);
             }
             let pad = *thickness as f32 * 0.5;
-            Some((left - pad, top - pad, right - left + pad * 2.0, bottom - top + pad * 2.0))
+            Some((
+                left - pad,
+                top - pad,
+                right - left + pad * 2.0,
+                bottom - top + pad * 2.0,
+            ))
         }
+        EditOp::OverlayImage { x, y, pixels } => Some((
+            *x as f32,
+            *y as f32,
+            pixels.width() as f32,
+            pixels.height() as f32,
+        )),
         EditOp::Text {
             text, x, y, size, ..
         } => {
@@ -1123,7 +1272,30 @@ fn point_segment_distance(p: (f32, f32), a: (u32, u32), b: (u32, u32)) -> f32 {
 /// 命中已有标注。容差按屏幕像素换算，缩放后手感一致。
 fn annotation_hit(op: &EditOp, point: (f32, f32), tolerance: f32) -> bool {
     match op {
-        EditOp::AnnotateStroke { points, thickness, .. } => {
+        EditOp::AnnotateLine {
+            start,
+            end,
+            thickness,
+            arrow,
+            ..
+        } => {
+            let reach = *thickness as f32 * 0.5 + tolerance;
+            point_segment_distance(point, *start, *end) <= reach
+                || (*arrow
+                    && mira_core::edit::arrow_wings(
+                        (start.0 as f32, start.1 as f32),
+                        (end.0 as f32, end.1 as f32),
+                        *thickness as f32,
+                    )
+                    .into_iter()
+                    .any(|(x, y)| {
+                        point_segment_distance(point, (x.round() as u32, y.round() as u32), *end)
+                            <= reach
+                    }))
+        }
+        EditOp::AnnotateStroke {
+            points, thickness, ..
+        } => {
             let reach = *thickness as f32 * 0.5 + tolerance;
             points.windows(2).any(|pair| {
                 point_segment_distance(point, pair[0], pair[1]) <= reach
@@ -1146,11 +1318,34 @@ fn annotation_hit(op: &EditOp, point: (f32, f32), tolerance: f32) -> bool {
                 return false;
             }
             // 小对象（点类图标、文字）整块可点；大形状只认边框，避免挡住内部继续作画。
-            if w <= 80.0 && h <= 80.0 || matches!(op, EditOp::Text { .. }) {
-                return true;
+            match op {
+                EditOp::AnnotateShape {
+                    shape: AnnotationShape::Ellipse,
+                    thickness,
+                    fill,
+                    ..
+                } => {
+                    let radius = (w * 0.5, h * 0.5);
+                    let distance =
+                        ((px - x - radius.0) / radius.0).hypot((py - y - radius.1) / radius.1);
+                    let reach = (*thickness as f32 + tolerance) / radius.0.min(radius.1);
+                    distance <= 1.0 + reach && (fill.is_some() || distance >= 1.0 - reach)
+                }
+                EditOp::AnnotateShape {
+                    shape: AnnotationShape::Rectangle,
+                    thickness,
+                    fill,
+                    ..
+                } => {
+                    let inner = *thickness as f32 + tolerance;
+                    fill.is_some()
+                        || !(px > x + inner
+                            && py > y + inner
+                            && px < x + w - inner
+                            && py < y + h - inner)
+                }
+                _ => true,
             }
-            let inner = 8.0 + tolerance;
-            !(px > x + inner && py > y + inner && px < x + w - inner && py < y + h - inner)
         }
     }
 }
@@ -1161,7 +1356,12 @@ impl Viewer {
             return;
         }
         let path = self.path.clone();
-        let generation = self.generation;
+        self.rotate_section_open = false;
+        self.straighten_section_open = false;
+        self.resize_section_open = false;
+        self.ai_expand_open = false;
+        self.edit_texture_generation = self.edit_texture_generation.wrapping_add(1);
+        let generation = self.edit_texture_generation;
 
         self.mode = EditMode::Edit;
         self.editor = None;
@@ -1182,21 +1382,13 @@ impl Viewer {
                 .await;
 
             this.update(cx, |viewer, cx| {
-                if viewer.mode != EditMode::Edit || viewer.generation != generation {
+                if viewer.mode != EditMode::Edit || viewer.edit_texture_generation != generation {
                     return;
                 }
                 viewer.edit_loading = false;
                 match decoded {
                     Ok(rgba) => {
-                        let mut editor = EditSession::new(rgba);
-                        let bounds = editor.dimensions();
-                        editor.crop = Some(CropRectF {
-                            x: 0.0,
-                            y: 0.0,
-                            width: bounds.0.max(1.0),
-                            height: bounds.1.max(1.0),
-                        });
-                        viewer.editor = Some(editor);
+                        viewer.editor = Some(EditSession::new(rgba));
                         viewer.refresh_edit_texture(cx);
                     }
                     Err(error) => {
@@ -1216,9 +1408,10 @@ impl Viewer {
             return;
         };
         let rgba = editor.doc.working().clone();
-        editor.texture_generation += 1;
-        let generation = editor.texture_generation;
-        editor.texture = None;
+        self.edit_texture_generation = self.edit_texture_generation.wrapping_add(1);
+        let generation = self.edit_texture_generation;
+        editor.preview_pixels = None;
+        editor.mosaic_preview_rendered = 0;
 
         cx.spawn(async move |this, cx| {
             let prepared = cx
@@ -1235,13 +1428,16 @@ impl Viewer {
                 let Some(editor) = viewer.editor.as_mut() else {
                     return;
                 };
-                if editor.texture_generation != generation {
+                if viewer.edit_texture_generation != generation {
                     return;
                 }
                 match prepared {
                     Ok(rgba) => {
-                        editor.texture =
-                            Some(Arc::new(crate::render_image_from_rgba(rgba)));
+                        let texture = Arc::new(crate::render_image_from_rgba(rgba.clone()));
+                        if let Some(previous) = editor.texture.replace(texture) {
+                            cx.drop_image(previous, None);
+                        }
+                        editor.preview_pixels = Some(rgba);
                     }
                     Err(error) => {
                         viewer.toast = Some(error.to_string());
@@ -1254,12 +1450,28 @@ impl Viewer {
         .detach();
     }
 
+    fn edit_inspector_width(&self) -> Option<f32> {
+        self.editor
+            .as_ref()
+            .filter(|editor| editor.inspector_open)?;
+        Some(INSPECTOR_W.min((self.viewport.0 * 0.53).max(150.0)))
+    }
+
+    fn crop_controls_active(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.tool == EditTool::Adjust)
+            && !self.rotate_section_open
+            && !self.straighten_section_open
+            && !self.resize_section_open
+            && !self.ai_expand_open
+    }
+
     fn edit_canvas_size(&self) -> (f32, f32) {
-        let inspector = if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-            RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
-        } else {
-            0.0
-        };
+        let inspector = RAIL_W
+            + self
+                .edit_inspector_width()
+                .map_or(0.0, |width| width + CARD_MARGIN * 2.0);
         (
             (self.viewport.0 - inspector).max(1.0),
             (self.viewport.1 - BAR_H - STATUS_H).max(1.0),
@@ -1300,12 +1512,7 @@ impl Viewer {
         if std::env::var_os("MIRA_DEBUG").is_some() {
             eprintln!("EDIT-SELECT-TOOL {tool:?}");
         }
-        if self.watermark_input.is_some() {
-            self.commit_watermark_input(None, cx);
-        }
-        if self.watermark_number_input.is_some() {
-            self.commit_watermark_number(None, cx);
-        }
+        self.commit_editor_inputs(cx);
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1316,13 +1523,15 @@ impl Viewer {
             editor.crop_input = None;
             editor.mosaic_input = None;
             editor.text_edit = None;
-            editor.annotate_rect = None;
-            editor.annotate_drag = None;
-            editor.annotate_points.clear();
+            editor.clear_gestures();
             editor.selected_annotation = None;
-            editor.mosaic_rect = None;
-            editor.mosaic_drag = None;
-            editor.mosaic_points.clear();
+        }
+        editor.inspector_open = true;
+        editor.pan_canvas = false;
+        self.slider_drag = None;
+        if tool == EditTool::Tone {
+            editor.sync_tone_fields();
+            editor.prepare_filter_thumbnails();
         }
         if tool == EditTool::Adjust && editor.crop.is_none() {
             let bounds = editor.dimensions();
@@ -1337,6 +1546,10 @@ impl Viewer {
     }
 
     fn apply_crop(&mut self, cx: &mut Context<Self>) {
+        if !self.crop_controls_active() {
+            return;
+        }
+        self.commit_crop_input(None, cx);
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1375,6 +1588,8 @@ impl Viewer {
                 editor.crop_drag = None;
                 editor.crop_shape = CropShape::Rectangle;
                 editor.resize_input = None;
+                self.rotate_free_op_index = None;
+                self.rotate_angle = 0;
                 editor.fit = true;
                 editor.sync_resize_fields();
                 self.refresh_edit_texture(cx);
@@ -1387,33 +1602,31 @@ impl Viewer {
     }
 
     fn apply_edit_op(&mut self, op: EditOp, cx: &mut Context<Self>) {
-        self.rotate_free_op_index = None;
-        let keeps_selection = matches!(
-            &op,
-            EditOp::AnnotateShape { .. } | EditOp::AnnotateStroke { .. } | EditOp::Text { .. }
-        );
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        let dimensions = editor.doc.dimensions();
+        let count = editor.doc.op_count();
         match editor.doc.apply(op) {
-            Ok(()) => {
-                editor.crop = None;
-                editor.crop_drag = None;
-                editor.crop_input = None;
-            editor.mosaic_input = None;
-            editor.text_edit = None;
-                editor.annotate_rect = None;
-                editor.annotate_drag = None;
-                if !keeps_selection {
-                    editor.selected_annotation = None;
+            Ok(()) if count != editor.doc.op_count() => {
+                self.rotate_free_op_index = None;
+                self.rotate_angle = 0;
+                for image in editor.filter_thumbnails.drain(..) {
+                    cx.drop_image(image, None);
                 }
-                editor.mosaic_rect = None;
-                editor.mosaic_drag = None;
-                editor.resize_input = None;
-                editor.fit = true;
-                editor.sync_resize_fields();
+                editor.clear_gestures();
+                if dimensions != editor.doc.dimensions() {
+                    editor.crop = None;
+                    editor.crop_input = None;
+                    editor.resize_input = None;
+                    editor.selected_annotation = None;
+                    editor.fit = true;
+                    editor.sync_resize_fields();
+                }
+                self.toast = None;
                 self.refresh_edit_texture(cx);
             }
+            Ok(()) => {}
             Err(error) => self.toast = Some(error.to_string()),
         }
         cx.notify();
@@ -1450,6 +1663,9 @@ impl Viewer {
             return;
         }
         if let Some(editor) = self.editor.as_mut() {
+            if editor.tone_filter == filter {
+                return;
+            }
             editor.tone_filter = filter;
         }
         self.apply_tone_params(cx);
@@ -1535,8 +1751,6 @@ impl Viewer {
                 editor.annotate_drag = None;
                 editor.annotate_points.clear();
                 editor.selected_annotation = None;
-                editor.mosaic_rect = None;
-                editor.mosaic_drag = None;
                 editor.mosaic_points.clear();
                 self.refresh_edit_texture(cx);
             }
@@ -1549,6 +1763,7 @@ impl Viewer {
     }
 
     fn set_crop_aspect(&mut self, aspect: CropAspect, cx: &mut Context<Self>) {
+        self.activate_crop_controls(cx);
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1566,6 +1781,7 @@ impl Viewer {
     }
 
     fn set_crop_shape(&mut self, shape: CropShape, cx: &mut Context<Self>) {
+        self.activate_crop_controls(cx);
         if let Some(editor) = self.editor.as_mut() {
             editor.crop_shape = shape;
         }
@@ -1573,6 +1789,8 @@ impl Viewer {
     }
 
     fn set_crop_tab(&mut self, tab: CropTab, cx: &mut Context<Self>) {
+        self.commit_crop_input(None, cx);
+        self.activate_crop_controls(cx);
         if let Some(editor) = self.editor.as_mut() {
             editor.crop_tab = tab;
         }
@@ -1580,6 +1798,7 @@ impl Viewer {
     }
 
     fn select_crop_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate_crop_controls(cx);
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1600,11 +1819,41 @@ impl Viewer {
             Some((width, height)) => {
                 let ratio = width as f32 / height.max(1) as f32;
                 editor.crop_aspect = CropAspect::Free;
-                editor.crop = Some(centered_aspect_crop(bounds, ratio));
+                let width = (width as f32).min(bounds.0).min(bounds.1 * ratio);
+                let height = width / ratio;
+                editor.crop = Some(CropRectF {
+                    x: (bounds.0 - width) * 0.5,
+                    y: (bounds.1 - height) * 0.5,
+                    width,
+                    height,
+                });
             }
         }
         editor.crop_drag = None;
         cx.notify();
+    }
+
+    fn cancel_crop(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.crop = None;
+            editor.crop_drag = None;
+            editor.crop_input = None;
+        }
+        cx.notify();
+    }
+
+    fn activate_crop_controls(&mut self, cx: &mut Context<Self>) {
+        self.rotate_section_open = false;
+        self.straighten_section_open = false;
+        self.resize_section_open = false;
+        self.ai_expand_open = false;
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.crop.is_none())
+        {
+            self.reset_crop(cx);
+        }
     }
 
     fn reset_crop(&mut self, cx: &mut Context<Self>) {
@@ -1624,34 +1873,28 @@ impl Viewer {
         cx.notify();
     }
 
-    fn adjust_mosaic_size(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if let Some(editor) = self.editor.as_mut() {
-            let next = editor.mosaic_size as i32 + delta;
-            editor.mosaic_size = next.clamp(1, MAX_MOSAIC_RADIUS as i32) as u32;
-        }
-        cx.notify();
-    }
-
     fn upload_asset(&mut self, watermark: bool, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+            .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"])
             .pick_file()
         else {
             return;
         };
-        let Ok(image) = image::open(&path) else {
-            self.toast = Some("无法读取所选图片".to_owned());
-            cx.notify();
-            return;
+        let source = match decode::decode(&path) {
+            Ok(image) => image,
+            Err(error) => {
+                self.toast = Some(error.to_string());
+                cx.notify();
+                return;
+            }
         };
-        let source = image.to_rgba8();
         let op = {
             let Some(editor) = self.editor.as_ref() else {
                 return;
             };
             let (doc_width, doc_height) = editor.doc.dimensions();
-            let max_width = (doc_width / 3).max(32);
-            let max_height = (doc_height / 3).max(32);
+            let max_width = (doc_width / 3).max(1);
+            let max_height = (doc_height / 3).max(1);
             let scale = (max_width as f32 / source.width() as f32)
                 .min(max_height as f32 / source.height() as f32)
                 .min(1.0);
@@ -1669,44 +1912,53 @@ impl Viewer {
             } else {
                 doc_height.saturating_sub(height) / 2
             };
-            let Some(rect) = CropRect::new(x, y, width, height) else {
-                return;
-            };
-            EditOp::PastePatch {
-                rect,
-                pixels: scaled.as_raw().clone(),
+            EditOp::OverlayImage {
+                x,
+                y,
+                pixels: Arc::new(scaled),
             }
         };
         self.apply_edit_op(op, cx);
-        self.toast = Some(if watermark {
-            "图片水印已插入".to_owned()
-        } else {
-            "素材已插入".to_owned()
-        });
-        cx.notify();
     }
 
     fn select_watermark_template(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.watermark_selected = Some(index);
+        if index >= WATERMARK_TEMPLATES.len() {
+            return;
+        }
+        self.commit_watermark_input(None, cx);
+        self.commit_watermark_number(None, cx);
         if index == 0 {
             self.upload_asset(true, cx);
             return;
         }
-        if index == 1 {
-            if self.watermark_text.trim().is_empty() {
-                self.watermark_text = "文本水印".to_owned();
+        if self.watermark_selected != Some(index) {
+            self.watermark_selected = Some(index);
+            self.watermark_font = 0;
+            self.watermark_bold = index != 1;
+            self.watermark_text = if index >= 5 {
+                "严禁复制"
+            } else {
+                WATERMARK_TEMPLATES[index]
             }
-            self.watermark_tile = true;
-            self.watermark_size = 32;
-            self.watermark_opacity = 100;
-            self.watermark_angle = -15;
+            .to_owned();
+            self.watermark_tile = index == 1;
+            self.watermark_size = if index == 1 {
+                32
+            } else {
+                self.editor.as_ref().map_or(32, |editor| {
+                    (editor.doc.width().min(editor.doc.height()) / 9).clamp(4, 64)
+                })
+            };
+            self.watermark_opacity = if index == 1 { 100 } else { 65 };
+            self.watermark_angle = if index == 1 { -15 } else { 0 };
             self.watermark_spacing = 133;
-        } else {
-            self.watermark_text = WATERMARK_TEMPLATES[index].to_owned();
-            self.watermark_tile = false;
-            self.watermark_angle = -15;
-            self.watermark_size = 64;
-            self.watermark_opacity = 35;
+            self.watermark_color = match index {
+                0 | 1 => [128, 128, 128, 255],
+                2..=5 => [186, 45, 49, 255],
+                6 => [212, 109, 44, 255],
+                7 => [28, 128, 90, 255],
+                _ => [42, 89, 147, 255],
+            };
         }
         self.apply_watermark(cx);
     }
@@ -1716,7 +1968,7 @@ impl Viewer {
             let Some(editor) = self.editor.as_ref() else {
                 return;
             };
-            let Some(font) = editor.font.clone() else {
+            let Some((_, font)) = editor.fonts.get(self.watermark_font).cloned() else {
                 self.toast = Some("未找到可用的中文字体".to_owned());
                 return;
             };
@@ -1731,6 +1983,11 @@ impl Viewer {
                 spacing: self.watermark_spacing,
                 tile: self.watermark_tile,
                 bold: self.watermark_bold,
+                border: self
+                    .watermark_selected
+                    .and_then(|index| index.checked_sub(2))
+                    .and_then(|index| STAMP_BORDERS.get(index))
+                    .copied(),
             })
         };
         let existing = self.watermark_op_index;
@@ -1845,7 +2102,11 @@ impl Viewer {
         };
         let raw = input.read(cx).text().trim().to_owned();
         match raw.parse::<i32>() {
-            Ok(value) => self.set_watermark_field(field, value as i16, cx),
+            Ok(value) => self.set_watermark_field(
+                field,
+                value.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                cx,
+            ),
             Err(_) => self.toast = Some("请输入有效的数字".to_owned()),
         }
         if let Some(window) = window {
@@ -1867,27 +2128,13 @@ impl Viewer {
         if self.watermark_number_input.is_some() {
             self.commit_watermark_number(None, cx);
         }
+        self.commit_annotation_text(None, cx);
+        self.commit_mosaic_input(None, cx);
         if let Some(editor) = self.editor.as_mut() {
-            if editor.add_section == section && editor.add_open {
-                editor.add_open = false;
-                editor.mosaic_baseline = None;
-                editor.annotate_points.clear();
-                editor.mosaic_points.clear();
-            } else {
-                editor.add_section = section;
-                editor.add_open = true;
-                editor.annotate_rect = None;
-                editor.annotate_drag = None;
-                editor.annotate_points.clear();
-                editor.mosaic_rect = None;
-                editor.mosaic_drag = None;
-                editor.mosaic_points.clear();
-                editor.mosaic_baseline = if section == AddSection::Mosaic {
-                    Some(editor.doc.working().clone())
-                } else {
-                    None
-                };
-            }
+            editor.add_open = editor.add_section != section || !editor.add_open;
+            editor.add_section = section;
+            editor.clear_gestures();
+            editor.selected_annotation = None;
         }
         cx.notify();
     }
@@ -1896,45 +2143,31 @@ impl Viewer {
         if let Some(editor) = self.editor.as_mut() {
             editor.add_section = section;
             editor.add_open = true;
-            editor.annotate_rect = None;
-            editor.annotate_drag = None;
-            editor.annotate_points.clear();
-            editor.mosaic_rect = None;
-            editor.mosaic_drag = None;
-            editor.mosaic_points.clear();
-            editor.mosaic_baseline = if section == AddSection::Mosaic {
-                Some(editor.doc.working().clone())
-            } else {
-                None
-            };
+            editor.clear_gestures();
+            editor.selected_annotation = None;
         }
         cx.notify();
     }
 
     fn set_annotate_kind(&mut self, kind: AnnotateKind, cx: &mut Context<Self>) {
+        self.commit_annotation_text(None, cx);
         if let Some(editor) = self.editor.as_mut() {
             editor.annotate_kind = kind;
-            editor.annotate_shape = kind.shape().unwrap_or(AnnotationShape::Rectangle);
-            editor.annotate_rect = None;
-            editor.annotate_drag = None;
-            editor.annotate_points.clear();
-        }
-        cx.notify();
-    }
-
-    fn set_annotate_shape(&mut self, shape: AnnotationShape, cx: &mut Context<Self>) {
-        if let Some(editor) = self.editor.as_mut() {
-            editor.annotate_shape = shape;
-            editor.annotate_kind = AnnotateKind::from_shape(shape);
+            editor.selected_annotation = None;
+            editor.clear_gestures();
         }
         cx.notify();
     }
 
     fn set_mosaic_size(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.commit_mosaic_input(None, cx);
         if let Some(editor) = self.editor.as_mut() {
-            editor.mosaic_size = size.clamp(1, MAX_MOSAIC_RADIUS);
+            let size = size.clamp(1, MAX_MOSAIC_RADIUS);
+            if editor.mosaic_size != size {
+                editor.mosaic_size = size;
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 
     fn begin_mosaic_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1999,16 +2232,6 @@ impl Viewer {
         cx.notify();
     }
 
-    fn set_mosaic_auto(&mut self, auto: bool, cx: &mut Context<Self>) {
-        if let Some(editor) = self.editor.as_mut() {
-            editor.mosaic_auto = auto;
-        }
-        if auto {
-            self.toast = Some("自动打码需要登录并联网，当前版本暂不可用".to_owned());
-        }
-        cx.notify();
-    }
-
     fn set_annotate_color(&mut self, color: [u8; 4], cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.as_mut() {
             editor.annotate_color = color;
@@ -2049,28 +2272,29 @@ impl Viewer {
         cx.notify();
     }
 
-    fn toggle_text_bold(&mut self, cx: &mut Context<Self>) {
+    fn toggle_text_style(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.as_mut() {
-            editor.text_bold = !editor.text_bold;
+            let style = &mut editor.text_style;
+            let value = match index {
+                0 => &mut style.bold,
+                1 => &mut style.italic,
+                2 => &mut style.underline,
+                _ => &mut style.strikethrough,
+            };
+            *value = !*value;
         }
         self.refresh_selected_annotation(cx);
         cx.notify();
     }
 
-    fn select_last_annotation(&mut self) {
+    fn cycle_text_font(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.as_mut() {
-            let Some(index) = editor.doc.op_count().checked_sub(1) else {
-                return;
-            };
-            if matches!(
-                editor.doc.ops().get(index),
-                Some(EditOp::AnnotateShape { .. })
-                    | Some(EditOp::AnnotateStroke { .. })
-                    | Some(EditOp::Text { .. })
-            ) {
-                editor.selected_annotation = Some(index);
+            if editor.fonts.len() > 1 {
+                editor.text_font = (editor.text_font + 1) % editor.fonts.len();
             }
         }
+        self.refresh_selected_annotation(cx);
+        cx.notify();
     }
 
     /// 把属性条当前的颜色/线宽/字号/字重回写到选中的标注对象。
@@ -2081,14 +2305,18 @@ impl Viewer {
         let Some(index) = editor.selected_annotation else {
             return;
         };
-        let Some(op) = editor.doc.ops().get(index).cloned() else {
+        let Some(op) = editor.doc.annotation(index).cloned() else {
             editor.selected_annotation = None;
             return;
         };
         let color = editor.annotate_color;
         let thickness = editor.annotate_thickness;
         let text_size = editor.text_size;
-        let text_bold = editor.text_bold;
+        let text_style = editor.text_style;
+        let text_font = editor
+            .fonts
+            .get(editor.text_font)
+            .map(|(_, font)| font.clone());
         let text_fill = editor.annotate_fill;
         let text_dashed = editor.annotate_dashed;
         let next = match op {
@@ -2103,6 +2331,22 @@ impl Viewer {
                     None
                 },
                 dashed: text_dashed,
+            },
+            EditOp::AnnotateLine {
+                start, end, arrow, ..
+            } => EditOp::AnnotateLine {
+                start,
+                end,
+                arrow,
+                color,
+                thickness,
+                dashed: text_dashed,
+            },
+            EditOp::AnnotationNumber { rect, number, .. } => EditOp::AnnotationNumber {
+                rect,
+                number,
+                color,
+                thickness,
             },
             EditOp::AnnotateStroke { points, .. } => EditOp::AnnotateStroke {
                 points,
@@ -2120,7 +2364,7 @@ impl Viewer {
                 ..
             } => EditOp::Text {
                 text,
-                font,
+                font: text_font.unwrap_or(font),
                 font_index,
                 x,
                 y,
@@ -2128,14 +2372,14 @@ impl Viewer {
                 color,
                 angle_tenths,
                 opacity,
-                bold: text_bold,
+                style: text_style,
             },
             _ => return,
         };
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        match editor.doc.replace_op(index, next) {
+        match editor.doc.update_annotation(index, next) {
             Ok(()) => {
                 self.refresh_edit_texture(cx);
                 cx.notify();
@@ -2147,6 +2391,60 @@ impl Viewer {
         }
     }
 
+    fn move_selected_annotation(&mut self, (dx, dy): (i32, i32), cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(index) = editor.selected_annotation else {
+            return;
+        };
+        let Some(mut op) = editor.doc.annotation(index).cloned() else {
+            return;
+        };
+        let Some((x, y, width, height)) = annotation_bounds(&op) else {
+            return;
+        };
+        let bounds = editor.dimensions();
+        let dx = dx.clamp(
+            (-x).ceil().min(0.0) as i32,
+            (bounds.0 - x - width).floor().max(0.0) as i32,
+        );
+        let dy = dy.clamp(
+            (-y).ceil().min(0.0) as i32,
+            (bounds.1 - y - height).floor().max(0.0) as i32,
+        );
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        let translate =
+            |(x, y): (u32, u32)| (x.saturating_add_signed(dx), y.saturating_add_signed(dy));
+        match &mut op {
+            EditOp::AnnotateShape { rect, .. } | EditOp::AnnotationNumber { rect, .. } => {
+                (rect.x, rect.y) = translate((rect.x, rect.y));
+            }
+            EditOp::AnnotateLine { start, end, .. } => {
+                *start = translate(*start);
+                *end = translate(*end);
+            }
+            EditOp::AnnotateStroke { points, .. } => {
+                for point in points {
+                    *point = translate(*point);
+                }
+            }
+            EditOp::Text { x, y, .. } => {
+                *x = x.saturating_add(dx);
+                *y = y.saturating_add(dy);
+            }
+            EditOp::OverlayImage { x, y, .. } => (*x, *y) = translate((*x, *y)),
+            _ => return,
+        }
+        match editor.doc.update_annotation(index, op) {
+            Ok(()) => self.refresh_edit_texture(cx),
+            Err(error) => self.toast = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn delete_selected_annotation(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.as_mut() else {
             return;
@@ -2154,16 +2452,6 @@ impl Viewer {
         let Some(index) = editor.selected_annotation.take() else {
             return;
         };
-        let removable = matches!(
-            editor.doc.ops().get(index),
-            Some(EditOp::AnnotateShape { .. })
-                | Some(EditOp::AnnotateStroke { .. })
-                | Some(EditOp::Text { .. })
-        );
-        if !removable {
-            cx.notify();
-            return;
-        }
         match editor.doc.remove_op(index) {
             Ok(()) => {
                 self.refresh_edit_texture(cx);
@@ -2175,173 +2463,158 @@ impl Viewer {
     }
 
     fn apply_annotation(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
         let dimensions = editor.doc.dimensions();
         let color = editor.annotate_color;
         let thickness = editor.annotate_thickness;
-        if editor.annotate_kind == AnnotateKind::Brush {
-            if editor.annotate_points.len() < 2 {
-                self.toast = Some("请先在图上涂抹".to_owned());
-                cx.notify();
-                return;
-            }
-            let points = editor
-                .annotate_points
-                .iter()
-                .map(|(x, y)| {
-                    (
-                        x.round().clamp(0.0, dimensions.0 as f32) as u32,
-                        y.round().clamp(0.0, dimensions.1 as f32) as u32,
-                    )
-                })
-                .collect();
-            self.apply_edit_op(
+        let dashed = editor.annotate_dashed;
+        let kind = editor.annotate_kind;
+        let op = match kind {
+            AnnotateKind::Brush => {
+                let points = pixel_points(&std::mem::take(&mut editor.annotate_points), dimensions);
+                if points.is_empty() {
+                    return;
+                }
                 EditOp::AnnotateStroke {
                     points,
                     color,
                     thickness,
-                },
-                cx,
-            );
-            self.select_last_annotation();
-            if let Some(editor) = self.editor.as_mut() {
-                editor.annotate_points.clear();
-                editor.annotate_rect = None;
-                editor.annotate_drag = None;
+                }
             }
-            return;
-        }
-        let Some(selection) = editor.annotate_rect else {
-            self.toast = Some("请先在图上框选标注区域".to_owned());
-            cx.notify();
-            return;
-        };
-        let Some(rect) = CropRect::from_f32(
-            selection.x,
-            selection.y,
-            selection.width,
-            selection.height,
-            dimensions,
-        ) else {
-            self.toast = Some("标注区域无效".to_owned());
-            cx.notify();
-            return;
-        };
-        let Some(shape) = editor.annotate_kind.shape() else {
-            return;
-        };
-        self.apply_edit_op(
-            EditOp::AnnotateShape {
-                rect,
-                shape,
-                color,
-                thickness,
-                fill: if editor.annotate_fill {
-                    Some(with_alpha(color, 90))
+            AnnotateKind::Line | AnnotateKind::Arrow => {
+                let start = editor.annotate_drag.take();
+                let end = editor.annotate_end.take();
+                editor.annotate_rect = None;
+                let (Some(start), Some(end)) = (start, end) else {
+                    return;
+                };
+                let (start, end) = (pixel_point(start, dimensions), pixel_point(end, dimensions));
+                if start == end {
+                    return;
+                }
+                EditOp::AnnotateLine {
+                    start,
+                    end,
+                    arrow: kind == AnnotateKind::Arrow,
+                    color,
+                    thickness,
+                    dashed,
+                }
+            }
+            _ => {
+                let Some(selection) = editor.annotate_rect.take() else {
+                    return;
+                };
+                let Some(shape) = kind.shape() else { return };
+                let Some(rect) = CropRect::from_f32(
+                    selection.x,
+                    selection.y,
+                    selection.width,
+                    selection.height,
+                    dimensions,
+                ) else {
+                    return;
+                };
+                if kind == AnnotateKind::Number {
+                    let number = editor
+                        .doc
+                        .ops()
+                        .iter()
+                        .filter(|op| matches!(op, EditOp::AnnotationNumber { .. }))
+                        .count() as u32
+                        + 1;
+                    EditOp::AnnotationNumber {
+                        rect,
+                        number,
+                        color,
+                        thickness,
+                    }
                 } else {
-                    None
-                },
-                dashed: editor.annotate_dashed,
-            },
-            cx,
-        );
-        self.select_last_annotation();
-        if let Some(editor) = self.editor.as_mut() {
-            editor.annotate_points.clear();
-            editor.annotate_rect = None;
-            editor.annotate_drag = None;
-        }
-        cx.notify();
-    }
-
-
-    fn set_mosaic_block(&mut self, block: u32, cx: &mut Context<Self>) {
-        if let Some(editor) = self.editor.as_mut() {
-            editor.mosaic_block = block;
-        }
-        cx.notify();
+                    let fill = editor.annotate_fill.then_some(with_alpha(color, 90));
+                    EditOp::AnnotateShape {
+                        rect,
+                        shape,
+                        color,
+                        thickness,
+                        fill,
+                        dashed,
+                    }
+                }
+            }
+        };
+        self.apply_edit_op(op, cx);
     }
 
     fn apply_mosaic(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if editor.mosaic_points.is_empty() {
-            self.toast = Some("请先在图上涂抹".to_owned());
-            cx.notify();
+        let points = std::mem::take(&mut editor.mosaic_points);
+        editor.mosaic_clear_preview = None;
+        let points = pixel_points(&points, editor.doc.dimensions());
+        if points.is_empty() {
             return;
         }
-        let dimensions = editor.doc.dimensions();
-        let points: Vec<(u32, u32)> = editor
-            .mosaic_points
-            .iter()
-            .map(|(x, y)| {
-                (
-                    x.round().clamp(0.0, dimensions.0 as f32) as u32,
-                    y.round().clamp(0.0, dimensions.1 as f32) as u32,
-                )
-            })
-            .collect();
-        if editor.mosaic_mode == BrushMode::Erase {
-            let Some(baseline) = editor.mosaic_baseline.as_ref() else {
-                self.toast = Some("没有可恢复的原始像素".to_owned());
-                cx.notify();
-                return;
-            };
-            let radius = editor.mosaic_size as i64;
-            let mut left = dimensions.0 as i64;
-            let mut top = dimensions.1 as i64;
-            let mut right = 0i64;
-            let mut bottom = 0i64;
-            for (x, y) in &points {
-                left = left.min(*x as i64 - radius);
-                top = top.min(*y as i64 - radius);
-                right = right.max(*x as i64 + radius);
-                bottom = bottom.max(*y as i64 + radius);
-            }
-            let rect = CropRect::from_f32(
-                left.max(0) as f32,
-                top.max(0) as f32,
-                (right - left).max(1) as f32,
-                (bottom - top).max(1) as f32,
-                dimensions,
-            );
-            let Some(rect) = rect else {
-                cx.notify();
-                return;
-            };
-            let mut pixels = Vec::with_capacity(rect.width as usize * rect.height as usize * 4);
-            for y in rect.y..rect.y + rect.height {
-                for x in rect.x..rect.x + rect.width {
-                    let pixel = baseline.get_pixel(x, y);
-                    pixels.extend_from_slice(&pixel.0);
-                }
-            }
-            self.apply_edit_op(EditOp::PastePatch { rect, pixels }, cx);
-            if let Some(editor) = self.editor.as_mut() {
-                editor.mosaic_points.clear();
-                editor.mosaic_drag = None;
-                editor.mosaic_rect = None;
-            }
-            return;
-        }
-        let radius = editor.mosaic_size.clamp(1, MAX_MOSAIC_RADIUS);
-        let block = editor.mosaic_block.max(2);
-        self.apply_edit_op(
+        let radius = editor.mosaic_radius();
+        let op = if editor.mosaic_mode == BrushMode::Erase {
+            EditOp::MosaicErase { points, radius }
+        } else {
             EditOp::MosaicBrush {
                 points,
                 radius,
-                block,
-            },
-            cx,
-        );
-        if let Some(editor) = self.editor.as_mut() {
-            editor.mosaic_points.clear();
-            editor.mosaic_drag = None;
-            editor.mosaic_rect = None;
+                block: editor.mosaic_block,
+            }
+        };
+        self.apply_edit_op(op, cx);
+    }
+
+    fn apply_local_repair(&mut self, cx: &mut Context<Self>) {
+        use mira_core::edit::RepairRegion;
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let path = std::mem::take(&mut editor.mosaic_points);
+        let rect = editor.annotate_rect.take();
+        editor.annotate_drag = None;
+        editor.annotate_end = None;
+        let mut points = pixel_points(&path, editor.doc.dimensions());
+        if points.is_empty() {
+            return;
         }
+        let radius = editor.repair_size.div_ceil(2);
+        if editor.repair_eraser {
+            self.apply_edit_op(EditOp::RestoreRepair { points, radius }, cx);
+            return;
+        }
+        let region = match editor.repair_mode {
+            1 | 2 => {
+                let Some(rect) = rect.filter(|rect| !rect.is_tiny()) else {
+                    return;
+                };
+                let Some(rect) = CropRect::from_f32(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    editor.doc.dimensions(),
+                ) else {
+                    return;
+                };
+                if editor.repair_mode == 1 {
+                    RepairRegion::Rectangle(rect)
+                } else {
+                    RepairRegion::Ellipse(rect)
+                }
+            }
+            3 => {
+                points.truncate(1);
+                RepairRegion::Brush { points, radius }
+            }
+            _ => RepairRegion::Brush { points, radius },
+        };
+        self.apply_edit_op(EditOp::LocalRepair(region), cx);
     }
 
     fn begin_straighten_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2408,12 +2681,10 @@ impl Viewer {
     fn adjust_straighten(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.commit_straighten_input(None, cx);
         if let Some(editor) = self.editor.as_mut() {
-            editor.straighten_angle = (editor.straighten_angle + delta)
-                .clamp(
-                    -(MAX_STRAIGHTEN_TENTHS as f32 / 10.0),
-                    MAX_STRAIGHTEN_TENTHS as f32 / 10.0,
-                )
-                .round();
+            editor.straighten_angle = (editor.straighten_angle + delta).clamp(
+                -(MAX_STRAIGHTEN_TENTHS as f32 / 10.0),
+                MAX_STRAIGHTEN_TENTHS as f32 / 10.0,
+            );
         }
         cx.notify();
     }
@@ -2525,7 +2796,8 @@ impl Viewer {
             CropField::Height => height,
         };
         let color = Hsla::from(rgb(Palette::for_window(window.appearance()).text));
-        let input = cx.new(|cx| TextInput::new(value.to_string(), color, cx));
+        let initial = editor.crop_unit.format(value);
+        let input = cx.new(|cx| TextInput::new(initial, color, cx));
         window.focus(&input.read(cx).focus_handle());
         if let Some(editor) = self.editor.as_mut() {
             editor.crop_input = Some(CropInput { field, input });
@@ -2541,7 +2813,7 @@ impl Viewer {
             return;
         };
         let text = state.input.read(cx).text().trim().to_owned();
-        let Ok(value) = text.parse::<u32>() else {
+        let Some(value) = editor.crop_unit.parse(&text) else {
             self.toast = Some("请输入有效的裁剪尺寸".to_owned());
             if let Some(window) = window {
                 window.focus(&self.focus);
@@ -2549,14 +2821,6 @@ impl Viewer {
             cx.notify();
             return;
         };
-        if value == 0 {
-            self.toast = Some("裁剪尺寸需要大于 0".to_owned());
-            if let Some(window) = window {
-                window.focus(&self.focus);
-            }
-            cx.notify();
-            return;
-        }
         let (doc_width, doc_height) = editor.doc.dimensions();
         let mut crop = editor.crop.unwrap_or(CropRectF {
             x: 0.0,
@@ -2569,13 +2833,15 @@ impl Viewer {
             CropField::Width => {
                 crop.width = value.min(doc_width as u32) as f32;
                 if editor.crop_lock {
-                    crop.height = (crop.width / ratio).clamp(1.0, doc_height as f32);
+                    crop.width = crop.width.min(doc_height as f32 * ratio);
+                    crop.height = (crop.width / ratio).max(1.0);
                 }
             }
             CropField::Height => {
                 crop.height = value.min(doc_height as u32) as f32;
                 if editor.crop_lock {
-                    crop.width = (crop.height * ratio).clamp(1.0, doc_width as f32);
+                    crop.height = crop.height.min(doc_width as f32 / ratio);
+                    crop.width = (crop.height * ratio).max(1.0);
                 }
             }
         }
@@ -2611,15 +2877,23 @@ impl Viewer {
     fn begin_annotation_text(
         &mut self,
         anchor: (f32, f32),
+        existing: Option<(usize, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.commit_annotation_text(None, cx);
+        let (target, text) =
+            existing.map_or((None, String::new()), |(index, text)| (Some(index), text));
         let color = Hsla::from(rgb(Palette::for_window(window.appearance()).text));
-        let input = cx.new(|cx| TextInput::new("文字".to_owned(), color, cx));
+        let input = cx.new(|cx| TextInput::new(text, color, cx));
         window.focus(&input.read(cx).focus_handle());
+        window.prevent_default();
         if let Some(editor) = self.editor.as_mut() {
-            editor.text_edit = Some(TextEdit { input, anchor });
+            editor.text_edit = Some(TextEdit {
+                input,
+                anchor,
+                target,
+            });
             editor.annotate_rect = None;
             editor.annotate_drag = None;
         }
@@ -2641,7 +2915,7 @@ impl Viewer {
             cx.notify();
             return;
         }
-        let Some(font) = editor.font.clone() else {
+        let Some((_, font)) = editor.fonts.get(editor.text_font).cloned() else {
             self.toast = Some("未找到可用的中文字体".to_owned());
             if let Some(window) = window {
                 window.focus(&self.focus);
@@ -2649,15 +2923,9 @@ impl Viewer {
             cx.notify();
             return;
         };
-        let (text_size, text_bold) = self
-            .editor
-            .as_ref()
-            .map(|editor| (editor.text_size, editor.text_bold))
-            .unwrap_or((32, false));
+        let text_size = editor.text_size;
+        let text_style = editor.text_style;
         let op = {
-            let Some(editor) = self.editor.as_ref() else {
-                return;
-            };
             let (width, height) = editor.doc.dimensions();
             let x = (state.anchor.0.round() as i32).clamp(0, width.saturating_sub(1) as i32);
             let y = (state.anchor.1.round() as i32).clamp(0, height.saturating_sub(1) as i32);
@@ -2671,11 +2939,17 @@ impl Viewer {
                 color: editor.annotate_color,
                 angle_tenths: 0,
                 opacity: 100,
-                bold: text_bold,
+                style: text_style,
             }
         };
-        self.apply_edit_op(op, cx);
-        self.select_last_annotation();
+        if let Some(index) = state.target {
+            match editor.doc.update_annotation(index, op) {
+                Ok(()) => self.refresh_edit_texture(cx),
+                Err(error) => self.toast = Some(error.to_string()),
+            }
+        } else {
+            self.apply_edit_op(op, cx);
+        }
         if let Some(window) = window {
             window.focus(&self.focus);
         }
@@ -2745,16 +3019,14 @@ impl Viewer {
                 editor.crop = None;
                 editor.crop_drag = None;
                 editor.crop_input = None;
-            editor.mosaic_input = None;
-            editor.text_edit = None;
-                editor.annotate_rect = None;
-                editor.annotate_drag = None;
+                editor.mosaic_input = None;
+                editor.text_edit = None;
+                editor.clear_gestures();
                 editor.selected_annotation = None;
-                editor.mosaic_rect = None;
-                editor.mosaic_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
+                editor.sync_tone_fields();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => self.toast = Some(error.to_string()),
@@ -2774,16 +3046,14 @@ impl Viewer {
                 editor.crop = None;
                 editor.crop_drag = None;
                 editor.crop_input = None;
-            editor.mosaic_input = None;
-            editor.text_edit = None;
-                editor.annotate_rect = None;
-                editor.annotate_drag = None;
+                editor.mosaic_input = None;
+                editor.text_edit = None;
+                editor.clear_gestures();
                 editor.selected_annotation = None;
-                editor.mosaic_rect = None;
-                editor.mosaic_drag = None;
                 editor.resize_input = None;
                 editor.fit = true;
                 editor.sync_resize_fields();
+                editor.sync_tone_fields();
                 self.refresh_edit_texture(cx);
             }
             Err(error) => self.toast = Some(error.to_string()),
@@ -2800,6 +3070,7 @@ impl Viewer {
         if self.mode != EditMode::Edit {
             return true;
         }
+        self.commit_editor_inputs(cx);
         let dirty = self
             .editor
             .as_ref()
@@ -2860,8 +3131,26 @@ impl Viewer {
     }
 
     fn exit_edit(&mut self, reload: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let reload = reload || self.editor.as_ref().is_some_and(|editor| editor.saved);
         self.mode = EditMode::View;
-        self.editor = None;
+        if let Some(mut editor) = self.editor.take() {
+            for image in editor
+                .texture
+                .take()
+                .into_iter()
+                .chain(editor.mosaic_preview_texture.take())
+                .chain(editor.filter_thumbnails)
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        self.watermark_op_index = None;
+        self.watermark_selected = None;
+        self.slider_drag = None;
+        self.watermark_input = None;
+        self.watermark_number_input = None;
+        self.rotate_free_op_index = None;
+        self.rotate_angle = 0;
         self.edit_loading = false;
         self.edit_error = None;
         self.drag_last = None;
@@ -2894,7 +3183,18 @@ impl Viewer {
         cx.quit();
     }
 
+    fn commit_editor_inputs(&mut self, cx: &mut Context<Self>) {
+        self.commit_annotation_text(None, cx);
+        self.commit_watermark_input(None, cx);
+        self.commit_watermark_number(None, cx);
+        self.commit_crop_input(None, cx);
+        self.commit_mosaic_input(None, cx);
+        self.commit_resize_input(None, cx);
+        self.commit_straighten_input(None, cx);
+    }
+
     fn save_editor(&mut self, save_as: bool, cx: &mut Context<Self>) -> bool {
+        self.commit_editor_inputs(cx);
         let Some(editor) = self.editor.as_ref() else {
             return false;
         };
@@ -2933,18 +3233,21 @@ impl Viewer {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.doc.mark_saved();
                     editor.saved = true;
+                    editor.sync_tone_fields();
+                    self.rotate_free_op_index = None;
+                    self.rotate_angle = 0;
                 }
                 if path_changed {
                     self.path = target.clone();
-                    if self.index < self.list.len() {
-                        self.list[self.index] = target.clone();
-                    } else if let Some(slot) = self
+                    self.list = mira_core::scan::siblings(&target).unwrap_or_default();
+                    self.index = self
                         .list
                         .iter()
                         .position(|candidate| candidate == &target)
-                    {
-                        self.index = slot;
-                    }
+                        .unwrap_or_else(|| {
+                            self.list.push(target.clone());
+                            self.list.len() - 1
+                        });
                     if let Ok(info) = decode::probe(&target) {
                         self.info = Some(info);
                         self.image = info.as_f32();
@@ -2976,83 +3279,56 @@ impl Viewer {
         let Some(geom) = self.edit_geom() else {
             return;
         };
-        if point.1 < BAR_H
-            || point.0 < geom.canvas_x
-            || point.0 > geom.canvas_x + geom.canvas_w
-            || point.1 < geom.canvas_y
-            || point.1 > geom.canvas_y + geom.canvas_h
-        {
+        if !geom.contains_canvas(point) {
+            return;
+        }
+        if self.editor.as_ref().is_some_and(|editor| editor.pan_canvas) || event.modifiers.alt {
+            self.drag_last = Some(point);
+            cx.notify();
             return;
         }
         let Some(image_point) = geom.screen_to_image(point) else {
+            self.drag_last = Some(point);
             return;
         };
-        let annotation_mode = self.editor.as_ref().is_some_and(|editor| {
-            editor.tool == EditTool::Add
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.tool == EditTool::Add
                 && editor.add_open
                 && editor.add_section == AddSection::Annotate
-        });
-        if annotation_mode {
-            let tolerance = 6.0 / geom.scale.max(0.05);
-            let hit = self.editor.as_ref().and_then(|editor| {
-                editor
+            {
+                let tolerance = 5.0 / geom.scale.max(0.05);
+                let hit = editor
                     .doc
-                    .ops()
-                    .iter()
-                    .enumerate()
-                    .rev()
+                    .annotations()
+                    .filter(|(_, op)| !matches!(op, EditOp::OverlayImage { .. }))
                     .find(|(_, op)| annotation_hit(op, image_point, tolerance))
-                    .map(|(index, _)| index)
-            });
-            if let Some(index) = hit {
-                let op = self
-                    .editor
-                    .as_ref()
-                    .and_then(|editor| editor.doc.ops().get(index))
-                    .cloned();
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.selected_annotation = Some(index);
-                    let fill_active = matches!(
-                        &op,
-                        Some(EditOp::AnnotateShape { fill: Some(_), .. })
-                    );
-                    let dashed_active = matches!(
-                        &op,
-                        Some(EditOp::AnnotateShape { dashed: true, .. })
-                    );
-                    match op {
-                        Some(EditOp::AnnotateShape {
-                            color, thickness, ..
-                        })
-                        | Some(EditOp::AnnotateStroke {
-                            color, thickness, ..
-                        }) => {
-                            editor.annotate_color = color;
-                            editor.annotate_thickness = thickness;
-                            editor.annotate_fill = fill_active;
-                            editor.annotate_dashed = dashed_active;
+                    .map(|(index, _)| index);
+                if let Some(index) = hit {
+                    if event.click_count >= 2 {
+                        if let Some(EditOp::Text { text, x, y, .. }) = editor.doc.annotation(index)
+                        {
+                            let (anchor, existing) =
+                                ((*x as f32, *y as f32), (index, text.clone()));
+                            self.commit_annotation_text(None, cx);
+                            self.select_annotation(index, cx);
+                            self.begin_annotation_text(anchor, Some(existing), window, cx);
+                            return;
                         }
-                        Some(EditOp::Text {
-                            color,
-                            size,
-                            bold,
-                            ..
-                        }) => {
-                            editor.annotate_color = color;
-                            editor.text_size = size;
-                            editor.text_bold = bold;
-                        }
-                        _ => {}
                     }
-                    editor.annotate_rect = None;
-                    editor.annotate_drag = None;
-                    editor.annotate_points.clear();
                 }
-                self.toast = None;
-                cx.notify();
-                return;
-            }
-            if let Some(editor) = self.editor.as_mut() {
+                if hit.is_some() && hit == editor.selected_annotation {
+                    editor.annotation_move = Some((image_point, (0, 0)));
+                    return;
+                }
+                if editor.annotate_kind == AnnotateKind::Text {
+                    if let Some(index) = hit {
+                        self.commit_annotation_text(None, cx);
+                        self.select_annotation(index, cx);
+                        return;
+                    }
+                } else {
+                    editor.annotation_pick = hit.map(|index| (index, point));
+                }
                 editor.selected_annotation = None;
             }
         }
@@ -3063,12 +3339,24 @@ impl Viewer {
                 && editor.annotate_kind == AnnotateKind::Text
         });
         if annotation_text {
-            self.begin_annotation_text(image_point, window, cx);
+            self.begin_annotation_text(image_point, None, window, cx);
             return;
         }
+        let crop_active = self.crop_controls_active();
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if editor.tool == EditTool::Erase {
+            editor.mosaic_points.clear();
+            editor.mosaic_points.push(image_point);
+            editor.mosaic_hover = Some(image_point);
+            if !editor.repair_eraser && matches!(editor.repair_mode, 1 | 2) {
+                editor.annotate_drag = Some(image_point);
+            }
+            self.toast = None;
+            cx.notify();
+            return;
+        }
         if editor.tool == EditTool::Add && editor.add_open {
             match editor.add_section {
                 AddSection::Annotate => {
@@ -3079,8 +3367,8 @@ impl Viewer {
                         editor.annotate_drag = None;
                         editor.annotate_rect = None;
                     } else if kind.is_point_tool() {
-                        let size = 64.0;
                         let bounds = editor.dimensions();
+                        let size = (32.0 / geom.scale).min(bounds.0.min(bounds.1));
                         editor.annotate_rect = Some(CropRectF::from_edges(
                             image_point.0 - size * 0.5,
                             image_point.1 - size * 0.5,
@@ -3091,35 +3379,56 @@ impl Viewer {
                         editor.annotate_drag = None;
                     } else {
                         editor.annotate_drag = Some(image_point);
-                        editor.annotate_rect = Some(CropRectF {
-                            x: image_point.0,
-                            y: image_point.1,
-                            width: 0.0,
-                            height: 0.0,
-                        });
+                        editor.annotate_end = Some(image_point);
+                        editor.annotate_rect = None;
                     }
                     self.toast = None;
                     cx.notify();
                     return;
                 }
                 AddSection::Mosaic => {
-                    editor.mosaic_drag = Some(image_point);
                     editor.mosaic_points.clear();
                     editor.mosaic_points.push(image_point);
-                    editor.mosaic_rect = Some(CropRectF {
-                        x: image_point.0,
-                        y: image_point.1,
-                        width: 0.0,
-                        height: 0.0,
-                    });
+                    editor.mosaic_hover = Some(image_point);
+                    editor.mosaic_clear_preview =
+                        if editor.mosaic_mode == BrushMode::Erase && editor.doc.has_mosaic() {
+                            editor.preview_pixels.as_ref().and_then(|preview| {
+                                let original = editor.doc.without_mosaic().ok()?;
+                                Some(if original.dimensions() == preview.dimensions() {
+                                    original
+                                } else {
+                                    image::imageops::resize(
+                                        &original,
+                                        preview.width(),
+                                        preview.height(),
+                                        image::imageops::FilterType::Triangle,
+                                    )
+                                })
+                            })
+                        } else {
+                            None
+                        };
                     self.toast = None;
                     cx.notify();
                     return;
                 }
-                AddSection::Material | AddSection::Watermark => {}
+                AddSection::Material | AddSection::Watermark => {
+                    let hit = editor
+                        .doc
+                        .annotations()
+                        .filter(|(_, op)| matches!(op, EditOp::OverlayImage { .. }))
+                        .find(|(_, op)| annotation_hit(op, image_point, 0.0))
+                        .map(|(index, _)| index);
+                    editor.selected_annotation = hit;
+                    if hit.is_some() {
+                        editor.annotation_move = Some((image_point, (0, 0)));
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
-        if editor.tool != EditTool::Adjust {
+        if !crop_active {
             self.drag_last = Some(point);
             self.toast = None;
             cx.notify();
@@ -3132,7 +3441,7 @@ impl Viewer {
             if let Some(handle) = crop_handle_at(crop, point, geom) {
                 kind = handle;
                 base = Some(crop);
-            } else if crop.contains(image_point) {
+            } else if crop.contains(image_point) && !crop.is_full(editor.dimensions()) {
                 kind = DragKind::Move;
                 base = Some(crop);
             }
@@ -3167,56 +3476,159 @@ impl Viewer {
             return;
         };
 
-        if let Some(editor) = self.editor.as_mut() {
-            let current = geom.screen_to_image_clamped(now);
-            let bounds = (
-                editor.doc.width() as f32,
-                editor.doc.height() as f32,
+        if !self.edit_exit_prompt.is_some() {
+            changed |= self.update_edit_pointer(
+                now,
+                geom,
+                event.pressed_button == Some(MouseButton::Left),
             );
-            if let Some(start) = editor.annotate_drag {
-                editor.annotate_rect = Some(CropRectF::from_points(start, current, bounds));
-                changed = true;
-            } else if editor.annotate_kind == AnnotateKind::Brush
-                && !editor.annotate_points.is_empty()
-            {
-                if editor
-                    .annotate_points
-                    .last()
-                    .is_none_or(|last| (last.0 - current.0).hypot(last.1 - current.1) >= 1.0)
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn select_annotation(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(op) = editor.doc.annotation(index) else {
+            return;
+        };
+        editor.annotate_fill = false;
+        editor.annotate_dashed = false;
+        match op {
+            EditOp::AnnotateShape {
+                color,
+                thickness,
+                fill,
+                dashed,
+                ..
+            } => {
+                editor.annotate_color = *color;
+                editor.annotate_thickness = *thickness;
+                editor.annotate_fill = fill.is_some();
+                editor.annotate_dashed = *dashed;
+            }
+            EditOp::AnnotateLine {
+                color,
+                thickness,
+                dashed,
+                ..
+            } => {
+                editor.annotate_color = *color;
+                editor.annotate_thickness = *thickness;
+                editor.annotate_dashed = *dashed;
+            }
+            EditOp::AnnotateStroke {
+                color, thickness, ..
+            }
+            | EditOp::AnnotationNumber {
+                color, thickness, ..
+            } => {
+                editor.annotate_color = *color;
+                editor.annotate_thickness = *thickness;
+            }
+            EditOp::Text {
+                color,
+                size,
+                style,
+                font,
+                ..
+            } => {
+                editor.annotate_color = *color;
+                editor.text_size = *size;
+                editor.text_style = *style;
+                if let Some(index) = editor
+                    .fonts
+                    .iter()
+                    .position(|(_, data)| Arc::ptr_eq(font, data))
                 {
-                    editor.annotate_points.push(current);
-                    changed = true;
+                    editor.text_font = index;
                 }
             }
-            if let Some(_start) = editor.mosaic_drag {
-                if editor
-                    .mosaic_points
-                    .last()
-                    .is_none_or(|last| (last.0 - current.0).hypot(last.1 - current.1) >= 1.0)
+            _ => return,
+        }
+        editor.clear_gestures();
+        editor.selected_annotation = Some(index);
+        self.toast = None;
+        cx.notify();
+    }
+
+    fn update_edit_pointer(&mut self, now: (f32, f32), geom: EditGeom, pressed: bool) -> bool {
+        let mut changed = false;
+        if let Some(editor) = self.editor.as_mut() {
+            let current = geom.screen_to_image_clamped(now);
+            if editor.tool == EditTool::Erase
+                || editor.tool == EditTool::Add
+                    && editor.add_open
+                    && editor.add_section == AddSection::Mosaic
+            {
+                let hover = if geom.contains_canvas(now) {
+                    geom.screen_to_image(now)
+                } else {
+                    None
+                };
+                changed |= editor.mosaic_hover != hover;
+                editor.mosaic_hover = hover;
+            }
+            if !pressed {
+                if editor.annotate_drag.is_some()
+                    || !editor.annotate_points.is_empty()
+                    || !editor.mosaic_points.is_empty()
+                    || editor.crop_drag.is_some()
+                    || editor.annotation_move.is_some()
+                    || self.drag_last.is_some()
                 {
-                    editor.mosaic_points.push(current);
-                    let (mut left, mut top, mut right, mut bottom) =
-                        (current.0, current.1, current.0, current.1);
-                    for point in &editor.mosaic_points {
-                        left = left.min(point.0);
-                        top = top.min(point.1);
-                        right = right.max(point.0);
-                        bottom = bottom.max(point.1);
-                    }
-                    editor.mosaic_rect =
-                        Some(CropRectF::from_edges(left, top, right, bottom, bounds));
+                    editor.clear_gestures();
+                    self.drag_last = None;
                     changed = true;
+                }
+                return changed;
+            }
+            if let Some((_, anchor)) = editor.annotation_pick {
+                if (now.0 - anchor.0).hypot(now.1 - anchor.1) >= 3.0 {
+                    editor.annotation_pick = None;
+                }
+            }
+            let bounds = editor.dimensions();
+            if let Some((anchor, offset)) = editor.annotation_move.as_mut() {
+                let next = (
+                    (current.0 - anchor.0).round() as i32,
+                    (current.1 - anchor.1).round() as i32,
+                );
+                changed |= *offset != next;
+                *offset = next;
+                return changed;
+            }
+            if let Some(start) = editor.annotate_drag {
+                editor.annotate_end = Some(current);
+                editor.annotate_rect = Some(CropRectF::from_points(start, current, bounds));
+                changed = true;
+            }
+            for points in [&mut editor.annotate_points, &mut editor.mosaic_points] {
+                if let Some(last) = points.last() {
+                    if pixel_point(*last, editor.doc.dimensions())
+                        != pixel_point(current, editor.doc.dimensions())
+                    {
+                        points.push(current);
+                        changed = true;
+                    }
                 }
             }
             if let Some(drag) = editor.crop_drag {
                 let current = geom.screen_to_image_clamped(now);
-                let bounds = (
-                    editor.doc.width() as f32,
-                    editor.doc.height() as f32,
-                );
+                let bounds = (editor.doc.width() as f32, editor.doc.height() as f32);
+                let ratio = editor.crop_aspect.ratio(bounds).or_else(|| {
+                    editor.crop_lock.then(|| {
+                        drag.base
+                            .map_or(bounds.0 / bounds.1, |rect| rect.width / rect.height)
+                    })
+                });
                 let next = match drag.kind {
                     DragKind::New => {
-                        if let Some(ratio) = editor.crop_aspect.ratio(bounds) {
+                        if let Some(ratio) = ratio {
                             aspect_rect_from_anchor(drag.anchor, current, ratio, bounds)
                         } else {
                             CropRectF::from_points(drag.anchor, current, bounds)
@@ -3245,7 +3657,7 @@ impl Viewer {
                             width: bounds.0,
                             height: bounds.1,
                         });
-                        if let Some(ratio) = editor.crop_aspect.ratio(bounds) {
+                        if let Some(ratio) = ratio {
                             // 角柄拖动时，固定对角，比例从对角向拖动点展开。
                             let anchor = match handle {
                                 DragKind::Nw => (base.right(), base.bottom()),
@@ -3299,61 +3711,49 @@ impl Viewer {
             }
         }
 
-        if changed {
-            cx.notify();
-        }
+        changed
     }
 
     pub(crate) fn on_edit_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.edit_exit_prompt.is_some() {
+            return;
+        }
+        if let Some(geom) = self.edit_geom() {
+            let position = (f32::from(event.position.x), f32::from(event.position.y));
+            self.update_edit_pointer(position, geom, true);
+        }
         self.drag_last = None;
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        let mut commit_annotation = false;
-        let mut commit_mosaic = false;
-        if editor.tool == EditTool::Add && editor.add_open {
-            match editor.add_section {
-                AddSection::Annotate => {
-                    if editor.annotate_kind == AnnotateKind::Brush {
-                        commit_annotation = editor.annotate_points.len() >= 2;
-                    } else if editor.annotate_drag.take().is_some()
-                        || editor.annotate_rect.is_some()
-                    {
-                        if editor
-                            .annotate_rect
-                            .map(CropRectF::is_tiny)
-                            .unwrap_or(true)
-                        {
-                            editor.annotate_rect = None;
-                        } else {
-                            commit_annotation = true;
-                        }
-                    }
-                }
-                AddSection::Mosaic => {
-                    commit_mosaic = editor.mosaic_drag.take().is_some()
-                        && !editor.mosaic_points.is_empty();
-                    editor.mosaic_rect = None;
-                }
-                AddSection::Material | AddSection::Watermark => {}
-            }
-        }
         editor.crop_drag = None;
-        if editor.crop.map(CropRectF::is_tiny).unwrap_or(false) {
+        if editor.crop.is_some_and(CropRectF::is_tiny) {
             editor.crop = None;
         }
-        if commit_annotation {
-            self.apply_annotation(cx);
-        } else if commit_mosaic {
-            self.apply_mosaic(cx);
-        } else {
+        if let Some((_, offset)) = editor.annotation_move.take() {
+            self.move_selected_annotation(offset, cx);
             cx.notify();
+            return;
         }
+        if let Some((index, _)) = editor.annotation_pick.take() {
+            self.select_annotation(index, cx);
+            return;
+        }
+        if editor.tool == EditTool::Erase {
+            self.apply_local_repair(cx);
+        } else if editor.tool == EditTool::Add && editor.add_open {
+            match editor.add_section {
+                AddSection::Annotate => self.apply_annotation(cx),
+                AddSection::Mosaic => self.apply_mosaic(cx),
+                _ => {}
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn on_edit_wheel(
@@ -3498,6 +3898,10 @@ impl Viewer {
         let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "delete" | "backspace" => self.delete_selected_annotation(cx),
+            "left" => self.move_selected_annotation((if shift { -10 } else { -1 }, 0), cx),
+            "right" => self.move_selected_annotation((if shift { 10 } else { 1 }, 0), cx),
+            "up" => self.move_selected_annotation((0, if shift { -10 } else { -1 }), cx),
+            "down" => self.move_selected_annotation((0, if shift { 10 } else { 1 }), cx),
             "escape" => {
                 let deselected = self
                     .editor
@@ -3551,7 +3955,16 @@ impl Viewer {
             "1" => {
                 self.set_edit_zoom(1.0, cx);
             }
+            "space" => self.toggle_pan_canvas(cx),
             _ => {}
+        }
+    }
+
+    fn toggle_pan_canvas(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.pan_canvas = !editor.pan_canvas;
+            editor.clear_gestures();
+            cx.notify();
         }
     }
 
@@ -3607,30 +4020,30 @@ impl Viewer {
         cx: &mut Context<Self>,
         palette: Palette,
     ) -> AnyElement {
-        let editing_text = self
-            .editor
-            .as_ref()
-            .map(|editor| {
-                editor.resize_input.is_some()
-                    || editor.straighten_input.is_some()
-                    || editor.crop_input.is_some()
-                    || editor.mosaic_input.is_some()
-                    || editor.text_edit.is_some()
-            })
-            .unwrap_or(false)
-            || self.watermark_input.is_some()
-            || self.watermark_number_input.is_some();
-        if !editing_text {
+        let input = self.watermark_input.as_ref()
+            .or_else(|| self.watermark_number_input.as_ref().map(|(_, input)| input))
+            .or_else(|| {
+                let editor = self.editor.as_ref()?;
+                editor.text_edit.as_ref().map(|state| &state.input)
+                    .or(editor.mosaic_input.as_ref())
+                    .or_else(|| editor.crop_input.as_ref().map(|state| &state.input))
+                    .or_else(|| editor.resize_input.as_ref().map(|state| &state.input))
+                    .or(editor.straighten_input.as_ref())
+            });
+        if let Some(input) = input {
+            window.focus(&input.read(cx).focus_handle());
+        } else {
             window.focus(&self.focus);
         }
         self.sync_edit_view();
+        self.update_mosaic_preview(window);
 
         let editor_ready = self.editor.is_some();
         let canvas_layer = self.render_edit_canvas(palette, cx);
         let crop_layer = self.render_crop_overlay(palette);
         let annotate_layer = self.render_annotate_overlay();
         let annotation_selection = self.render_annotation_selection(palette);
-        let mosaic_layer = self.render_mosaic_overlay();
+        let mosaic_layer = self.render_mosaic_overlay(palette);
         let annotation_bar = self.render_annotation_property_bar(palette, cx);
         let text_editor = self.render_annotation_text_editor(palette);
         let crop_confirm = self.render_crop_confirm_bar(palette, cx);
@@ -3642,9 +4055,14 @@ impl Viewer {
             .bg(rgb(palette.bg))
             .track_focus(&self.focus)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && this.edge_hint.is_some() {
-                    this.edge_hint = None;
-                    cx.notify();
+                if !*hovered {
+                    let hide_brush = this
+                        .editor
+                        .as_mut()
+                        .is_some_and(|editor| editor.mosaic_hover.take().is_some());
+                    if this.edge_hint.take().is_some() || hide_brush {
+                        cx.notify();
+                    }
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
@@ -3652,7 +4070,7 @@ impl Viewer {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_click(cx.listener(Self::on_click))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(canvas_layer)
             .children(crop_layer)
             .children(annotate_layer)
@@ -3747,6 +4165,55 @@ impl Viewer {
         root.into_any_element()
     }
 
+    fn update_mosaic_preview(&mut self, window: &mut Window) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let active = editor.tool == EditTool::Add
+            && editor.add_section == AddSection::Mosaic
+            && editor.add_open
+            && !editor.mosaic_points.is_empty()
+            && editor.preview_pixels.is_some();
+        let count = if active {
+            editor.mosaic_points.len()
+        } else {
+            0
+        };
+        if count == editor.mosaic_preview_rendered
+            && (count != 0 || editor.mosaic_preview_texture.is_none())
+        {
+            return;
+        }
+        editor.mosaic_preview_rendered = count;
+        if let Some(previous) = editor.mosaic_preview_texture.take() {
+            let _ = window.drop_image(previous);
+        }
+        if !active {
+            return;
+        }
+        let Some(base) = editor.preview_pixels.as_ref() else {
+            return;
+        };
+        let clear = editor.mosaic_clear_preview.as_ref();
+        if editor.mosaic_mode == BrushMode::Erase && clear.is_none() {
+            return;
+        }
+        let image = editor.dimensions();
+        let ratio = base.width() as f32 / image.0;
+        let points: Vec<_> = editor
+            .mosaic_points
+            .iter()
+            .map(|&(x, y)| (x * ratio, y * base.height() as f32 / image.1))
+            .collect();
+        let points = pixel_points(&points, base.dimensions());
+        let radius = ((editor.mosaic_radius() as f32 * ratio).round() as u32).max(1);
+        let block = ((editor.mosaic_block as f32 * ratio).round() as u32).max(2);
+        editor.mosaic_preview_texture =
+            mira_core::edit::mosaic_preview(base, clear, &points, radius, block)
+                .ok()
+                .map(|rgba| Arc::new(crate::render_image_from_rgba(rgba)));
+    }
+
     fn render_edit_canvas(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let (canvas_w, canvas_h) = self.edit_canvas_size();
         let Some(editor) = self.editor.as_ref() else {
@@ -3768,8 +4235,11 @@ impl Viewer {
             origin: point(px(view.offset.0), px(BAR_H + view.offset.1)),
             size: size(px(image.0 * view.scale), px(image.1 * view.scale)),
         };
-        let paint: Option<(Arc<RenderImage>, gpui::Bounds<Pixels>)> =
-            editor.texture.clone().map(|texture| (texture, bounds));
+        let paint = editor
+            .mosaic_preview_texture
+            .clone()
+            .or_else(|| editor.texture.clone())
+            .map(|texture| (texture, bounds));
 
         let mut layer = div()
             .absolute()
@@ -3778,11 +4248,22 @@ impl Viewer {
             .w(px(canvas_w))
             .h(px(canvas_h))
             .overflow_hidden()
-            .cursor(if matches!(editor.tool, EditTool::Add | EditTool::Adjust) {
-                CursorStyle::Crosshair
-            } else {
-                CursorStyle::OpenHand
-            })
+            .cursor(
+                if !editor.pan_canvas
+                    && (editor.tool == EditTool::Erase
+                        || self.crop_controls_active()
+                        || editor.tool == EditTool::Add
+                            && editor.add_open
+                            && matches!(
+                                editor.add_section,
+                                AddSection::Annotate | AddSection::Mosaic
+                            ))
+                {
+                    CursorStyle::Crosshair
+                } else {
+                    CursorStyle::OpenHand
+                },
+            )
             .child(
                 canvas(
                     move |_bounds, _window, _cx| paint,
@@ -3831,11 +4312,10 @@ impl Viewer {
                 .absolute()
                 .left(px(0.))
                 .top(px(BAR_H))
-                .right(px(if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-                    RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
-                } else {
-                    0.0
-                }))
+                .right(px(RAIL_W
+                    + self
+                        .edit_inspector_width()
+                        .map_or(0.0, |width| width + CARD_MARGIN * 2.0)))
                 .bottom(px(STATUS_H))
                 .flex()
                 .items_center()
@@ -3849,9 +4329,6 @@ impl Viewer {
 
     /// 最右侧一级工具竖轨：单列图标，和 WPS 编辑态一致。
     fn render_edit_rail(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        if self.viewport.0 < INSPECTOR_MIN_WINDOW {
-            return div().into_any_element();
-        }
         let active = self
             .editor
             .as_ref()
@@ -3860,6 +4337,9 @@ impl Viewer {
         let ready_editor = self.editor.is_some();
 
         let mut rail = div()
+            .id("edit-rail-scroll")
+            .overflow_y_scroll()
+            .occlude()
             .absolute()
             .right(px(0.))
             .top(px(BAR_H))
@@ -3889,6 +4369,7 @@ impl Viewer {
                 .id(("edit-rail", index))
                 .w(px(32.))
                 .h(px(32.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3912,9 +4393,18 @@ impl Viewer {
                 item = item.opacity(0.38);
             }
             if ready {
-                item = item.on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_tool(tool, cx);
-                }));
+                item = item
+                    .tooltip(move |_, cx| cx.new(|_| EditTooltip(tool.label(), palette)).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(editor) = this.editor.as_mut() {
+                            if editor.tool == tool && editor.inspector_open {
+                                editor.inspector_open = false;
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        this.select_tool(tool, cx);
+                    }));
             }
             rail = rail.child(item);
         }
@@ -3923,22 +4413,23 @@ impl Viewer {
 
     /// 二级参数浮动卡：浮在画布上、紧贴一级竖轨左侧。
     fn render_edit_tools_card(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        if self.viewport.0 < INSPECTOR_MIN_WINDOW {
+        let Some(width) = self.edit_inspector_width() else {
             return div().into_any_element();
-        }
+        };
         let tool = self
             .editor
             .as_ref()
             .map(|editor| editor.tool)
             .unwrap_or(EditTool::Add);
-        let max_h = (self.viewport.1 - BAR_H - CARD_MARGIN - FLOATING_BOTTOM).max(220.0);
+        let max_h = (self.viewport.1 - BAR_H - CARD_MARGIN - STATUS_H).max(1.0);
 
         div()
             .absolute()
             .right(px(RAIL_W + CARD_MARGIN))
             .top(px(BAR_H + CARD_MARGIN))
-            .w(px(INSPECTOR_W))
+            .w(px(width))
             .h(px(max_h))
+            .occlude()
             .flex()
             .flex_col()
             .bg(rgb(palette.panel))
@@ -4070,6 +4561,9 @@ impl Viewer {
                     palette.text
                 }))
                 .cursor(CursorStyle::PointingHand)
+                .tooltip(move |_, cx| cx.new(|_| EditTooltip(kind.label(), palette)).into())
+                .flex_col()
+                .gap(px(2.))
                 .child(
                     svg()
                         .path(icons::icon_path(kind.icon()))
@@ -4079,7 +4573,8 @@ impl Viewer {
                         } else {
                             palette.text
                         })),
-                );
+                )
+                .child(div().text_size(px(10.)).child(kind.label()));
             if !selected {
                 cell = cell.hover(|style| style.border_color(rgb(palette.accent)));
             }
@@ -4118,51 +4613,86 @@ impl Viewer {
                     this.upload_asset(false, cx);
                 })),
         );
-        for (section_index, title) in ["图片", "图标", "边框"].iter().enumerate() {
-            let row = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(palette.text))
-                        .child(*title),
-                )
-                .child(
-                    div()
-                        .id(("material-more", section_index))
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.faint))
-                        .cursor(CursorStyle::PointingHand)
-                        .child("查看更多")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toast = Some("更多素材需要登录并联网，当前版本暂不可用".to_owned());
-                            cx.notify();
-                        })),
-                );
-            body = body.child(row);
-            let mut grid = div().flex().flex_wrap().gap(px(8.));
-            for index in 0..6 {
-                grid = grid.child(
-                    div()
-                        .id(("material-empty", section_index * 6 + index))
-                        .w(px(78.))
-                        .h(px(58.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .bg(tint(palette.text, 0.035))
-                        .text_size(px(10.))
-                        .text_color(rgb(palette.faint))
-                        .child("暂无"),
-                );
-            }
-            body = body.child(grid);
+        for title in ["图片", "图标", "边框"] {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.muted))
+                            .child("暂无在线素材"),
+                    ),
+            );
         }
         body.into_any_element()
+    }
+
+    fn favorite_watermark(&mut self, cx: &mut Context<Self>) {
+        self.commit_watermark_input(None, cx);
+        self.commit_watermark_number(None, cx);
+        let Some((font, _)) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.fonts.get(self.watermark_font))
+        else {
+            return;
+        };
+        let favorite = crate::state::FavoriteWatermark {
+            text: self.watermark_text.clone(),
+            font: (*font).to_owned(),
+            size: self.watermark_size,
+            opacity: self.watermark_opacity,
+            angle: self.watermark_angle,
+            spacing: self.watermark_spacing,
+            color: self.watermark_color,
+            tile: self.watermark_tile,
+            bold: self.watermark_bold,
+        };
+        match favorite.save() {
+            Ok(()) => {
+                self.watermark_favorite = Some(favorite);
+                self.toast = Some("已收藏文本水印".to_owned());
+            }
+            Err(error) => self.toast = Some(format!("收藏失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    fn insert_favorite_watermark(&mut self, cx: &mut Context<Self>) {
+        self.commit_watermark_input(None, cx);
+        self.commit_watermark_number(None, cx);
+        let Some(favorite) = self.watermark_favorite.clone() else {
+            return;
+        };
+        self.watermark_selected = Some(1);
+        self.watermark_text = favorite.text;
+        self.watermark_font = self
+            .editor
+            .as_ref()
+            .and_then(|editor| {
+                editor
+                    .fonts
+                    .iter()
+                    .position(|(name, _)| *name == favorite.font)
+            })
+            .unwrap_or(0);
+        self.watermark_size = favorite.size;
+        self.watermark_opacity = favorite.opacity;
+        self.watermark_angle = favorite.angle;
+        self.watermark_spacing = favorite.spacing;
+        self.watermark_color = favorite.color;
+        self.watermark_tile = favorite.tile;
+        self.watermark_bold = favorite.bold;
+        self.apply_watermark(cx);
     }
 
     fn render_watermark_inspector(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -4213,6 +4743,15 @@ impl Viewer {
             })));
         }
         body = body.child(grid);
+        if self.watermark_favorite.is_some() {
+            body = body.child(self.tool_choice(
+                ("watermark-favorite", 0),
+                "使用收藏水印",
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| this.insert_favorite_watermark(cx)),
+            ));
+        }
         if selected == Some(1) {
             body = body.child(self.render_watermark_text_params(palette, cx));
         }
@@ -4226,6 +4765,11 @@ impl Viewer {
         let tile = self.watermark_tile;
         let color = self.watermark_color;
         let input = self.watermark_input.clone();
+        let font_label = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.fonts.get(self.watermark_font))
+            .map_or("字体不可用", |(label, _)| *label);
         let sizes = [24u32, 32, 40, 48, 64, 80];
         let next_size = sizes
             .iter()
@@ -4282,29 +4826,47 @@ impl Viewer {
             .pt(px(2.))
             .child(
                 div()
+                    .id("watermark-font")
+                    .h(px(26.))
                     .flex()
-                    .gap(px(8.))
-                    .child(text_box)
-                    .child(
-                        div()
-                            .id("watermark-size")
-                            .w(px(64.))
-                            .h(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(palette.panel_border))
-                            .text_size(px(11.))
-                            .text_color(rgb(palette.text))
-                            .cursor(CursorStyle::PointingHand)
-                            .child(format!("{size}px"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.watermark_size = next_size;
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.text))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(font_label)
+                    .child(disclosure_icon(false, 8., palette.muted))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(editor) = this.editor.as_ref() {
+                            if editor.fonts.len() > 1 {
+                                this.watermark_font =
+                                    (this.watermark_font + 1) % editor.fonts.len();
                                 this.apply_watermark(cx);
-                            })),
-                    ),
+                            }
+                        }
+                    })),
+            )
+            .child(
+                div().flex().gap(px(8.)).child(text_box).child(
+                    div()
+                        .id("watermark-size")
+                        .w(px(64.))
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(palette.panel_border))
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.text))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(format!("{size}px"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.watermark_size = next_size;
+                            this.apply_watermark(cx);
+                        })),
+                ),
             )
             .child(
                 div()
@@ -4454,10 +5016,7 @@ impl Viewer {
                             .text_color(rgb(palette.muted)),
                     )
                     .child("收藏当前水印")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast = Some("已收藏当前水印（本次会话）".to_owned());
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.favorite_watermark(cx))),
             )
             .into_any_element()
     }
@@ -4472,34 +5031,7 @@ impl Viewer {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let steps = (max - min).max(1);
-        let position = (value - min).clamp(0, steps);
-        let track = div()
-            .h(px(4.))
-            .flex_1()
-            .flex()
-            .rounded_full()
-            .overflow_hidden()
-            .children((0..=steps).map(|step| {
-                let filled = step <= position;
-                let target = min + step;
-                div()
-                    .id(("watermark-step", field as usize * 400 + step as usize))
-                    .flex_1()
-                    .h_full()
-                    .bg(rgb(if filled { palette.accent } else { palette.panel_border }))
-                    .cursor(CursorStyle::PointingHand)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_watermark_field(field, target, cx);
-                    }))
-                    .on_mouse_move(cx.listener(
-                        move |this, event: &MouseMoveEvent, _, cx| {
-                            if event.pressed_button == Some(MouseButton::Left) {
-                                this.set_watermark_field(field, target, cx);
-                            }
-                        },
-                    ))
-            }));
+        let track = Self::value_slider(SliderId::Watermark(field), value, min, max, palette, cx);
         let number_input = self.watermark_number_input.clone();
         div()
             .flex()
@@ -4555,11 +5087,10 @@ impl Viewer {
         let active_style = editor.mosaic_style;
         let mode = editor.mosaic_mode;
         let size = editor.mosaic_size;
-        let auto = editor.mosaic_auto;
         let mut body = div().flex().flex_col().gap(px(10.)).px(px(16.)).pb(px(16.));
 
         let mut styles = div().flex().flex_wrap().gap(px(8.));
-        for (index, block) in MOSAIC_STYLES.iter().enumerate() {
+        for index in 0..MOSAIC_STYLES.len() {
             let selected = index == active_style;
             let mut thumb = div()
                 .id(("mosaic-style", index))
@@ -4574,21 +5105,32 @@ impl Viewer {
                     rgb(palette.panel_border)
                 })
                 .cursor(CursorStyle::PointingHand);
-            let cell = (78.0f32 / 6.0).max(1.0);
-            for row in 0..6 {
+            let cells = (14 - index).max(3);
+            let cell = 74.0 / cells as f32;
+            for row in 0..cells {
                 let mut line = div().flex();
-                for col in 0..6 {
-                    let shade = 0xE6u32 - (((row + col + *block as usize / 6) % 4) as u32 * 0x12);
+                for col in 0..cells {
+                    let shade = 0xE6u32 - (((row * 7 + col * 3) % 5) as u32 * 0x12);
                     let color = (shade << 16) | (shade << 8) | shade;
                     line = line.child(div().w(px(cell)).h(px(cell)).bg(rgb(color)));
                 }
                 thumb = thumb.child(line);
             }
+            thumb = thumb.tooltip(move |_, cx| {
+                let label = MOSAIC_STYLE_LABELS[index];
+                cx.new(|_| EditTooltip(label, palette)).into()
+            });
             styles = styles.child(thumb.on_click(cx.listener(move |this, _, _, cx| {
                 this.set_mosaic_style(index, cx);
             })));
         }
-        body = body.child(styles);
+        body = body.child(
+            div()
+                .id("mosaic-style-scroll")
+                .max_h(px(172.))
+                .overflow_y_scroll()
+                .child(styles),
+        );
 
         body = body.child(
             div()
@@ -4597,8 +5139,9 @@ impl Viewer {
                 .child(
                     div()
                         .id("mosaic-brush")
-                        .w(px(122.))
-                        .h(px(26.))
+                        .flex_1()
+                        .min_w(px(42.))
+                        .h(px(28.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4623,8 +5166,9 @@ impl Viewer {
                 .child(
                     div()
                         .id("mosaic-eraser")
-                        .w(px(122.))
-                        .h(px(26.))
+                        .flex_1()
+                        .min_w(px(42.))
+                        .h(px(28.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4692,72 +5236,21 @@ impl Viewer {
                         }))
                         .into_any_element(),
                 })
-                .child(
-                    div()
-                        .h(px(4.))
-                        .flex_1()
-                        .flex()
-                        .rounded_full()
-                        .overflow_hidden()
-                        .children((0..MAX_MOSAIC_RADIUS).map(|step| {
-                            let target = step + 1;
-                            div()
-                                .id(("mosaic-size-step", step as usize))
-                                .flex_1()
-                                .h_full()
-                                .bg(rgb(if target <= size {
-                                    palette.accent
-                                } else {
-                                    palette.panel_border
-                                }))
-                                .cursor(CursorStyle::PointingHand)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_mosaic_size(target, cx);
-                                }))
-                                .on_mouse_move(cx.listener(
-                                    move |this, event: &MouseMoveEvent, _, cx| {
-                                        if event.pressed_button == Some(MouseButton::Left) {
-                                            this.set_mosaic_size(target, cx);
-                                        }
-                                    },
-                                ))
-                        })),
-                ),
+                .child(Self::value_slider(
+                    SliderId::Mosaic,
+                    size as i16,
+                    1,
+                    100,
+                    palette,
+                    cx,
+                )),
         );
 
         body = body.child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.text))
-                        .child("自动打码"),
-                )
-                .child(
-                    div()
-                        .id("mosaic-auto")
-                        .w(px(34.))
-                        .h(px(18.))
-                        .rounded(px(9.))
-                        .bg(if auto { Hsla::from(rgb(palette.accent)) } else { tint(palette.text, 0.18) })
-                        .p(px(2.))
-                        .flex()
-                        .justify_end()
-                        .cursor(CursorStyle::PointingHand)
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .h(px(14.))
-                                .rounded(px(7.))
-                                .bg(gpui::white()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_mosaic_auto(!auto, cx);
-                        })),
-                ),
+                .text_size(px(11.))
+                .text_color(rgb(palette.muted))
+                .child("自动打码（待接入 AI）"),
         );
         body.into_any_element()
     }
@@ -4767,18 +5260,25 @@ impl Viewer {
             return div().into_any_element();
         };
         let tab = editor.crop_tab;
+        let crop_unit = editor.crop_unit;
         let active_aspect = editor.crop_aspect;
         let active_shape = editor.crop_shape;
         let crop = editor.crop;
         let dimensions = editor.doc.dimensions();
         let preset = editor.crop_preset;
 
-        let mut body = div().flex().flex_col().gap(px(10.)).px(px(16.)).pb(px(16.));
+        let mut body = div().flex().flex_col().gap(px(10.)).px(px(12.)).pb(px(16.));
         body = body.child(
             div()
+                .id("activate-crop")
                 .flex()
                 .items_center()
                 .justify_between()
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.activate_crop_controls(cx);
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -4870,55 +5370,48 @@ impl Viewer {
                 let (width, height) = crop
                     .map(|rect| (rect.width.round() as u32, rect.height.round() as u32))
                     .unwrap_or((dimensions.0 as u32, dimensions.1 as u32));
-                let crop_field = |field: CropField, value: u32, palette: Palette, cx: &mut Context<Self>| {
-                    let active = editor
-                        .crop_input
-                        .as_ref()
-                        .is_some_and(|state| state.field == field);
-                    if active {
-                        let input = editor
-                            .crop_input
-                            .as_ref()
-                            .map(|state| state.input.clone())
-                            .expect("active crop input");
-                        div()
-                            .flex_1()
-                            .h(px(30.))
-                            .px(px(6.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(palette.accent))
-                            .bg(rgb(palette.bg))
-                            .child(input)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(match field {
-                                CropField::Width => ("crop-input", 0usize),
-                                CropField::Height => ("crop-input", 1usize),
-                            })
-                            .flex_1()
-                            .h(px(30.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(palette.panel_border))
-                            .bg(rgb(palette.bg))
-                            .text_size(px(11.))
-                            .text_color(rgb(palette.text))
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(|style| style.border_color(rgb(palette.accent)))
-                            .child(format!("{value}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_crop_input(field, window, cx);
-                            }))
-                            .into_any_element()
-                    }
-                };
+                let crop_field =
+                    |field: CropField, value: u32, palette: Palette, cx: &mut Context<Self>| {
+                        if let Some(state) = editor.crop_input.as_ref().filter(|state| state.field == field) {
+                            let input = state.input.clone();
+                            div()
+                                .flex_1()
+                                .h(px(30.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(palette.accent))
+                                .bg(rgb(palette.bg))
+                                .child(input)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(match field {
+                                    CropField::Width => ("crop-input", 0usize),
+                                    CropField::Height => ("crop-input", 1usize),
+                                })
+                                .flex_1()
+                                .h(px(30.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(palette.panel_border))
+                                .bg(rgb(palette.bg))
+                                .text_size(px(11.))
+                                .text_color(rgb(palette.text))
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|style| style.border_color(rgb(palette.accent)))
+                                .child(crop_unit.format(value))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_crop_input(field, window, cx);
+                                }))
+                                .into_any_element()
+                        }
+                    };
                 let crop_locked = editor.crop_lock;
                 let link = div()
                     .id("crop-link")
@@ -4957,9 +5450,22 @@ impl Viewer {
                         .child(crop_field(CropField::Height, height, palette, cx))
                         .child(
                             div()
+                                .id("crop-unit")
                                 .text_size(px(11.))
                                 .text_color(rgb(palette.muted))
-                                .child("像素"),
+                                .cursor(CursorStyle::PointingHand)
+                                .child(crop_unit.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.commit_crop_input(None, cx);
+                                    if let Some(editor) = this.editor.as_mut() {
+                                        editor.crop_unit = match crop_unit {
+                                            ResizeUnit::Px => ResizeUnit::Cm,
+                                            ResizeUnit::Cm => ResizeUnit::In,
+                                            _ => ResizeUnit::Px,
+                                        };
+                                    }
+                                    cx.notify();
+                                })),
                         ),
                 );
                 body = body.child(
@@ -5126,15 +5632,14 @@ impl Viewer {
             cx,
         ));
         if self.straighten_section_open {
-            body = body
-                .child(self.render_straighten_row(palette, cx))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(self.simple_action("自动矫正", "自动矫正待接入", palette, cx))
-                        .child(self.simple_action("手动矫正", "手动矫正待接入", palette, cx)),
-                );
+            body = body.child(self.render_straighten_row(palette, cx)).child(
+                div().flex().gap(px(6.)).child(self.simple_action(
+                    "自动矫正",
+                    "自动矫正待接入",
+                    palette,
+                    cx,
+                )),
+            );
         }
 
         body = body.child(self.render_adjust_group(
@@ -5306,35 +5811,7 @@ impl Viewer {
 
     fn render_rotate_angle_row(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let value = self.rotate_angle;
-        let track = div()
-            .h(px(4.))
-            .flex_1()
-            .flex()
-            .rounded_full()
-            .overflow_hidden()
-            .children((-180i16..=180).map(|angle| {
-                let filled = angle <= value;
-                div()
-                    .id(("rotate-angle-step", (angle + 180) as usize))
-                    .flex_1()
-                    .h_full()
-                    .bg(rgb(if filled {
-                        palette.accent
-                    } else {
-                        palette.panel_border
-                    }))
-                    .cursor(CursorStyle::PointingHand)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_rotate_angle(angle, cx);
-                    }))
-                    .on_mouse_move(cx.listener(
-                        move |this, event: &MouseMoveEvent, _, cx| {
-                            if event.pressed_button == Some(MouseButton::Left) {
-                                this.apply_rotate_angle(angle, cx);
-                            }
-                        },
-                    ))
-            }));
+        let track = Self::value_slider(SliderId::Rotate, value, -180, 180, palette, cx);
         div()
             .flex()
             .items_center()
@@ -5389,14 +5866,13 @@ impl Viewer {
             )
             .child(disclosure_icon(open, 10., palette.faint));
         row = row.on_click(cx.listener(move |this, _, _, cx| {
-            match id {
-                "adjust-rotate" => this.rotate_section_open = !this.rotate_section_open,
-                "adjust-straighten" => {
-                    this.straighten_section_open = !this.straighten_section_open
-                }
-                "adjust-resize" => this.resize_section_open = !this.resize_section_open,
-                "adjust-expand" => this.ai_expand_open = !this.ai_expand_open,
-                _ => {}
+            this.commit_editor_inputs(cx);
+            this.rotate_section_open = id == "adjust-rotate" && !open;
+            this.straighten_section_open = id == "adjust-straighten" && !open;
+            this.resize_section_open = id == "adjust-resize" && !open;
+            this.ai_expand_open = id == "adjust-expand" && !open;
+            if let Some(editor) = this.editor.as_mut() {
+                editor.clear_gestures();
             }
             cx.notify();
         }));
@@ -5575,77 +6051,121 @@ impl Viewer {
     }
 
     fn render_erase_inspector(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = div().flex().flex_col().gap(px(10.)).px(px(16.)).pb(px(16.));
-        body = body.child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(palette.muted))
-                .child("消除（手动）"),
-        );
+        let Some(editor) = self.editor.as_ref() else {
+            return div().into_any_element();
+        };
         let mut modes = div().flex().flex_wrap().gap(px(6.));
         for (index, label) in ERASE_MODES.iter().enumerate() {
-            let active = index == 0;
-            modes = modes.child(
-                div()
-                    .id(("erase-mode", index))
-                    .w(px(62.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(if active {
-                        rgb(palette.accent)
-                    } else {
-                        rgb(palette.panel_border)
-                    })
-                    .bg(if active {
-                        tint(palette.accent, 0.10)
-                    } else {
-                        Hsla::from(rgb(palette.panel))
-                    })
-                    .text_size(px(11.))
-                    .text_color(rgb(if active {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    }))
-                    .child(*label),
-            );
-        }
-        body = body.child(modes);
-        body = body.child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(palette.muted))
-                .child("一键消除"),
-        );
-        let mut actions = div().flex().flex_wrap().gap(px(6.));
-        for (index, label) in ERASE_ACTIONS.iter().enumerate() {
-            actions = actions.child(
-                div()
-                    .id(("erase-action", index))
-                    .w(px(80.))
-                    .h(px(30.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(palette.panel_border))
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.text))
-                    .cursor(CursorStyle::PointingHand)
-                    .child(*label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toast = Some("消除能力待接入".to_owned());
+            modes = modes.child(self.tool_choice(
+                ("repair-mode", index),
+                label,
+                index == editor.repair_mode && !editor.repair_eraser,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(editor) = this.editor.as_mut() {
+                        editor.clear_gestures();
+                        editor.repair_mode = index;
+                        editor.repair_eraser = false;
                         cx.notify();
-                    })),
-            );
+                    }
+                }),
+            ));
         }
-        body = body.child(actions);
-        body.into_any_element()
+        let mut brush = div().flex().flex_wrap().gap(px(6.));
+        for (index, (name, erase)) in [("画笔", false), ("橡皮", true)].into_iter().enumerate()
+        {
+            brush = brush.child(self.tool_choice(
+                ("repair-brush", index),
+                name,
+                erase == editor.repair_eraser,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(editor) = this.editor.as_mut() {
+                        editor.clear_gestures();
+                        editor.repair_eraser = erase;
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(16.))
+            .pb(px(16.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.text))
+                    .child("消除（本地修补）"),
+            )
+            .child(modes)
+            .child(brush)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.muted))
+                            .child("大小"),
+                    )
+                    .child(Self::value_slider(
+                        SliderId::Repair,
+                        editor.repair_size as i16,
+                        1,
+                        100,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.text))
+                            .child(editor.repair_size.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.muted))
+                    .child("一键消除（待接入 AI）"),
+            )
+            .into_any_element()
+    }
+
+    fn tool_choice(
+        &self,
+        id: (&'static str, usize),
+        label: &'static str,
+        active: bool,
+        palette: Palette,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(if active {
+                palette.accent
+            } else {
+                palette.panel_border
+            }))
+            .bg(tint(palette.accent, if active { 0.10 } else { 0.0 }))
+            .text_size(px(11.))
+            .text_color(rgb(if active { palette.accent } else { palette.text }))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.border_color(rgb(palette.accent)))
+            .child(label)
+            .on_click(listener)
+            .into_any_element()
     }
 
     fn render_clarity_inspector(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -5769,11 +6289,10 @@ impl Viewer {
         for (index, label) in BASIC_FILTERS.iter().enumerate() {
             let selected = index == active_filter;
             let is_more = index == BASIC_FILTERS.len() - 1;
-            let tile = if is_more {
-                tint(palette.text, 0.05)
-            } else {
-                tint(palette.accent, 0.08 + (index % 5) as f32 * 0.035)
-            };
+            if is_more {
+                continue;
+            }
+            let tile = tint(palette.text, 0.05);
             grid = grid.child(
                 div()
                     .id(("filter-basic", index))
@@ -5798,25 +6317,20 @@ impl Viewer {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(if is_more { 10. } else { 9. }))
+                            .text_size(px(10.))
                             .text_color(rgb(if selected {
                                 palette.accent
                             } else {
                                 palette.faint
                             }))
-                            .child(if is_more {
-                                svg()
-                                    .path(icons::icon_path("more"))
-                                    .size(px(16.))
-                                    .text_color(rgb(if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.faint
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            }),
+                            .overflow_hidden()
+                            .children(
+                                editor
+                                    .filter_thumbnails
+                                    .get(index)
+                                    .cloned()
+                                    .map(|thumbnail| gpui::img(thumbnail).size_full()),
+                            ),
                     )
                     .child(
                         div()
@@ -5849,46 +6363,9 @@ impl Viewer {
             div()
                 .text_size(px(11.))
                 .text_color(rgb(palette.muted))
-                .child("创意"),
+                .child("在线创意滤镜暂不可用"),
         );
-        let mut creative = div().flex().flex_wrap().gap(px(8.));
-        for (index, label) in CREATIVE_FILTERS.iter().enumerate() {
-            creative = creative.child(
-                div()
-                    .id(("filter-creative", index))
-                    .w(px(78.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(3.))
-                    .cursor(CursorStyle::PointingHand)
-                    .child(
-                        div()
-                            .w(px(78.))
-                            .h(px(62.))
-                            .rounded(px(6.))
-                            .bg(tint(palette.text, 0.05))
-                            .border_1()
-                            .border_color(rgb(palette.panel_border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(8.))
-                                    .bg(tint(palette.accent, 0.10)),
-                            ),
-                    )
-                    .child(div().text_size(px(10.)).text_color(rgb(palette.muted)).child(*label))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast = Some("创意滤镜由服务端下发，当前不可用".to_owned());
-                        cx.notify();
-                    })),
-            );
-        }
-        body = body.child(creative);
+
         body = body.child(
             div()
                 .text_size(px(11.))
@@ -5925,6 +6402,109 @@ impl Viewer {
         body.into_any_element()
     }
 
+    fn update_slider(&mut self, slider: SliderId, value: i16, cx: &mut Context<Self>) {
+        match slider {
+            SliderId::Mosaic => self.set_mosaic_size(value as u32, cx),
+            SliderId::Repair => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.repair_size = value as u32;
+                    cx.notify();
+                }
+            }
+            SliderId::Rotate => self.apply_rotate_angle(value, cx),
+            SliderId::Watermark(field) => self.set_watermark_field(field, value, cx),
+            SliderId::Tone(field) => self.set_tone_field(field, value, cx),
+        }
+    }
+
+    fn value_slider(
+        slider: SliderId,
+        value: i16,
+        min: i16,
+        max: i16,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewer = cx.entity().downgrade();
+        div()
+            .flex_1()
+            .min_w(px(24.))
+            .h(px(26.))
+            .cursor(CursorStyle::PointingHand)
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, _| {
+                        let travel = bounds.size.width - px(12.);
+                        let left = bounds.origin.x + px(6.);
+                        let y = bounds.origin.y + px(13.);
+                        let fraction = f32::from(value - min) / f32::from(max - min);
+                        let split = left + travel * fraction.clamp(0.0, 1.0);
+                        let track = gpui::Bounds {
+                            origin: point(left, y - px(2.)),
+                            size: size(travel, px(4.)),
+                        };
+                        window.paint_quad(gpui::fill(track, rgb(palette.panel_border)));
+                        window.paint_quad(gpui::fill(
+                            gpui::Bounds {
+                                origin: track.origin,
+                                size: size(split - left, px(4.)),
+                            },
+                            rgb(palette.accent),
+                        ));
+                        if let Some(knob) = polygon_fill_path(
+                            CropShape::Ellipse,
+                            (f32::from(split) - 5., f32::from(y) - 5., 10., 10.),
+                        ) {
+                            window.paint_path(knob, rgb(palette.accent));
+                        }
+                        let at = move |x: Pixels| {
+                            min + (((x - left) / travel).clamp(0.0, 1.0) * f32::from(max - min))
+                                .round() as i16
+                        };
+                        let down = viewer.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && hitbox.is_hovered(window)
+                            {
+                                let _ = down.update(cx, |this, cx| {
+                                    this.slider_drag = Some(slider);
+                                    this.update_slider(slider, at(event.position.x), cx);
+                                });
+                            }
+                        });
+                        let dragging = viewer.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Bubble
+                                && event.pressed_button == Some(MouseButton::Left)
+                            {
+                                let _ = dragging.update(cx, |this, cx| {
+                                    if this.slider_drag == Some(slider) {
+                                        this.update_slider(slider, at(event.position.x), cx);
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                            {
+                                let _ = viewer.update(cx, |this, cx| {
+                                    if this.slider_drag == Some(slider) {
+                                        this.slider_drag = None;
+                                        this.update_slider(slider, at(event.position.x), cx);
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
     fn tone_slider_row(
         &self,
         label: &'static str,
@@ -5935,32 +6515,7 @@ impl Viewer {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let steps = (max - min).max(1);
-        let position = (value - min).clamp(0, steps);
-        let track = div()
-            .h(px(4.))
-            .flex_1()
-            .flex()
-            .rounded_full()
-            .overflow_hidden()
-            .children((0..=steps).map(|step| {
-                let filled = step <= position;
-                let target = min + step;
-                div()
-                    .id(("tone-step", field as usize * 300 + step as usize))
-                    .flex_1()
-                    .h_full()
-                    .bg(rgb(if filled { palette.accent } else { palette.panel_border }))
-                    .cursor(CursorStyle::PointingHand)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_tone_field(field, target, cx);
-                    }))
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            this.set_tone_field(field, target, cx);
-                        }
-                    }))
-            }));
+        let track = Self::value_slider(SliderId::Tone(field), value, min, max, palette, cx);
         div()
             .flex()
             .items_center()
@@ -6014,214 +6569,6 @@ impl Viewer {
             _ => {}
         }
         cx.notify();
-    }
-
-    fn render_rotate_inspector_content(
-        &self,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(editor) = self.editor.as_ref() else {
-            return div().into_any_element();
-        };
-        let active_field = editor.resize_input.as_ref().map(|state| state.field);
-        let can_resize = editor.resize_is_changed();
-        let rotate_open = self.rotate_section_open;
-        let resize_open = self.resize_section_open;
-
-        let rotate_buttons = div()
-            .flex()
-            .gap(px(6.))
-            .child(edit_icon_action(
-                "edit-rotate-left",
-                "rotate-left",
-                palette,
-                cx.listener(|this, _, _, cx| this.rotate_edit(false, cx)),
-            ))
-            .child(edit_icon_action(
-                "edit-rotate-right",
-                "rotate",
-                palette,
-                cx.listener(|this, _, _, cx| this.rotate_edit(true, cx)),
-            ))
-            .child(edit_icon_action(
-                "edit-flip-h",
-                "flip-h",
-                palette,
-                cx.listener(|this, _, _, cx| this.flip_edit(true, cx)),
-            ))
-            .child(edit_icon_action(
-                "edit-flip-v",
-                "flip-v",
-                palette,
-                cx.listener(|this, _, _, cx| this.flip_edit(false, cx)),
-            ));
-
-        let mut body = div().flex().flex_col().gap(px(8.));
-        body = body.child(
-            div()
-                .id("edit-rotate-section")
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor(CursorStyle::PointingHand)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.rotate_section_open = !this.rotate_section_open;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(palette.muted))
-                        .child("旋转与翻转"),
-                )
-                .child(disclosure_icon(rotate_open, 9., palette.faint)),
-        );
-        if rotate_open {
-            body = body
-                .child(rotate_buttons)
-                .child(self.render_straighten_row(palette, cx));
-        }
-        body = body.child(
-            div()
-                .id("edit-resize-section")
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor(CursorStyle::PointingHand)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.resize_section_open = !this.resize_section_open;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(palette.muted))
-                        .child("输出尺寸"),
-                )
-                .child(disclosure_icon(resize_open, 9., palette.faint)),
-        );
-        if resize_open {
-            body = body
-                .child(self.render_resize_units(palette, cx))
-                .child(dimension_row(
-                    "宽",
-                    editor.resize_width,
-                    active_field == Some(ResizeField::Width),
-                    editor.resize_input.as_ref().map(|state| state.input.clone()),
-                    editor.resize_unit,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.begin_resize_input(ResizeField::Width, window, cx);
-                    }),
-                ))
-                .child(dimension_row(
-                    "高",
-                    editor.resize_height,
-                    active_field == Some(ResizeField::Height),
-                    editor.resize_input.as_ref().map(|state| state.input.clone()),
-                    editor.resize_unit,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.begin_resize_input(ResizeField::Height, window, cx);
-                    }),
-                ))
-                .child(self.render_resize_presets(palette, cx));
-        }
-
-        if resize_open {
-            let lock = editor.resize_lock;
-            let mut lock_row = div()
-                .id("edit-resize-lock")
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor(CursorStyle::PointingHand)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(editor) = this.editor.as_mut() {
-                        editor.resize_lock = !editor.resize_lock;
-                        if editor.resize_lock {
-                            let width = editor.resize_width;
-                            editor.set_resize_value(ResizeField::Width, width);
-                        }
-                    }
-                    cx.notify();
-                }));
-            lock_row = lock_row.child(
-                div()
-                    .w(px(14.))
-                    .h(px(14.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(if lock {
-                        Hsla::from(rgb(palette.accent))
-                    } else {
-                        Hsla::from(rgb(palette.panel_border))
-                    })
-                    .bg(if lock {
-                        tint(palette.accent, 0.14)
-                    } else {
-                        Hsla::from(rgb(palette.panel))
-                    })
-                    .child(if lock {
-                        svg()
-                            .path(icons::icon_path("check"))
-                            .size(px(10.))
-                            .text_color(rgb(palette.accent))
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }),
-            );
-            lock_row = lock_row.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(if lock { palette.text } else { palette.muted }))
-                    .child("锁定比例"),
-            );
-            body = body.child(lock_row);
-
-            let apply_bg = if can_resize {
-                Hsla::from(rgb(palette.accent))
-            } else {
-                tint(palette.panel_border, 0.55)
-            };
-            let apply_text = if can_resize {
-                gpui::white()
-            } else {
-                Hsla::from(rgb(palette.faint))
-            };
-            let apply = div()
-                .id("edit-resize-apply")
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .bg(apply_bg)
-                .text_size(px(11.))
-                .text_color(apply_text)
-                .cursor(if can_resize {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::Arrow
-                })
-                .child("应用尺寸")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.apply_resize(cx);
-                }));
-            body = body.child(apply);
-        }
-
-        body.into_any_element()
     }
 
     fn render_straighten_row(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -6730,7 +7077,7 @@ impl Viewer {
             .child(maximize)
             .child(close);
 
-        let title_width = (self.viewport.0 - 620.0).clamp(120.0, 320.0);
+        let title_width = (self.viewport.0 - 440.0).clamp(1.0, 320.0);
         let title = div()
             .absolute()
             .left(px((self.viewport.0 - title_width) / 2.0))
@@ -6789,6 +7136,26 @@ impl Viewer {
             .as_ref()
             .map(|editor| editor.view.scale)
             .unwrap_or(1.0);
+
+        let panning = self.editor.as_ref().is_some_and(|editor| editor.pan_canvas);
+        let pan = div()
+            .id("edit-pan")
+            .h(px(24.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .text_color(rgb(if panning {
+                palette.accent
+            } else {
+                palette.text
+            }))
+            .bg(tint(palette.accent, if panning { 0.12 } else { 0.0 }))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(tint(palette.accent, 0.12)))
+            .child("平移")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_pan_canvas(cx)));
 
         let zoom_out = div()
             .id("edit-zoom-out")
@@ -6870,11 +7237,10 @@ impl Viewer {
             .child("1:1")
             .on_click(cx.listener(|this, _, _, cx| this.set_edit_zoom(1.0, cx)));
 
-        let right_inset = if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-            RAIL_W + INSPECTOR_W + CARD_MARGIN
-        } else {
-            0.0
-        };
+        let right_inset = RAIL_W
+            + self
+                .edit_inspector_width()
+                .map_or(0.0, |width| width + CARD_MARGIN);
 
         div()
             .absolute()
@@ -6889,8 +7255,13 @@ impl Viewer {
             .child(
                 div()
                     .absolute()
-                    .right(px(right_inset + 12.0))
-                    .bottom(px(FLOATING_BOTTOM))
+                    .right(px(if self.viewport.0 - right_inset >= 240.0 {
+                        right_inset + 12.0
+                    } else {
+                        RAIL_W + 8.0
+                    }))
+                    .occlude()
+                    .bottom(px((STATUS_H - 30.0) * 0.5))
                     .h(px(30.))
                     .flex()
                     .items_center()
@@ -6915,7 +7286,8 @@ impl Viewer {
                                     .child(zoom_in),
                             )
                             .child(fit)
-                            .child(one),
+                            .child(one)
+                            .child(pan),
                     ),
             )
             .into_any_element()
@@ -7043,11 +7415,10 @@ impl Viewer {
                 .absolute()
                 .bottom(px(STATUS_H + 10.))
                 .left(px(0.))
-                .right(px(if self.viewport.0 >= INSPECTOR_MIN_WINDOW {
-                    RAIL_W + INSPECTOR_W + CARD_MARGIN * 2.0
-                } else {
-                    0.0
-                }))
+                .right(px(RAIL_W
+                    + self
+                        .edit_inspector_width()
+                        .map_or(0.0, |width| width + CARD_MARGIN * 2.0)))
                 .flex()
                 .justify_center()
                 .child(
@@ -7074,9 +7445,13 @@ impl Viewer {
         Some(
             div()
                 .absolute()
-                .left(px(left.max(4.0)))
-                .top(px((top - 6.0).max(BAR_H + 4.0)))
-                .w(px(220.))
+                .left(px(left.clamp(4.0, (geom.canvas_w - 224.0).max(4.0))))
+                .top(px((top - 6.0).clamp(
+                    BAR_H + 4.0,
+                    (BAR_H + geom.canvas_h - 38.0).max(BAR_H + 4.0),
+                )))
+                .w(px((geom.canvas_w - 8.0).clamp(80.0, 220.0)))
+                .occlude()
                 .h(px(36.))
                 .px(px(8.))
                 .flex()
@@ -7108,14 +7483,18 @@ impl Viewer {
         let geom = self.edit_geom()?;
         let selected = editor
             .selected_annotation
-            .and_then(|index| editor.doc.ops().get(index));
+            .and_then(|index| editor.doc.annotation(index));
         let active_width = match selected {
             Some(EditOp::AnnotateShape { thickness, .. })
+            | Some(EditOp::AnnotateLine { thickness, .. })
+            | Some(EditOp::AnnotationNumber { thickness, .. })
             | Some(EditOp::AnnotateStroke { thickness, .. }) => *thickness,
             _ => editor.annotate_thickness,
         };
         let active_color = match selected {
             Some(EditOp::AnnotateShape { color, .. })
+            | Some(EditOp::AnnotateLine { color, .. })
+            | Some(EditOp::AnnotationNumber { color, .. })
             | Some(EditOp::AnnotateStroke { color, .. })
             | Some(EditOp::Text { color, .. }) => *color,
             _ => editor.annotate_color,
@@ -7125,30 +7504,37 @@ impl Viewer {
             _ => editor.annotate_fill,
         };
         let active_dashed = match selected {
-            Some(EditOp::AnnotateShape { dashed, .. }) => *dashed,
+            Some(EditOp::AnnotateShape { dashed, .. })
+            | Some(EditOp::AnnotateLine { dashed, .. }) => *dashed,
             _ => editor.annotate_dashed,
         };
-        let is_text = editor.annotate_kind == AnnotateKind::Text
-            || matches!(selected, Some(EditOp::Text { .. }));
+        let is_text = selected.map_or(editor.annotate_kind == AnnotateKind::Text, |op| {
+            matches!(op, EditOp::Text { .. })
+        });
         let text_size = match selected {
             Some(EditOp::Text { size, .. }) => *size,
             _ => editor.text_size,
         };
-        let text_bold = match selected {
-            Some(EditOp::Text { bold, .. }) => *bold,
-            _ => editor.text_bold,
-        };
-        let bar_width = if is_text { 520.0 } else { 500.0 };
+        let text_style = editor.text_style;
+        let font_label = editor
+            .fonts
+            .get(editor.text_font)
+            .map_or("字体不可用", |(name, _)| *name);
+        let bar_width = if is_text { 372.0 } else { 365.0 };
         let left = (geom.canvas_x + (geom.canvas_w - bar_width) * 0.5).max(8.0);
         let mut bar = div()
             .absolute()
             .left(px(left))
             .top(px(BAR_H + 8.0))
-            .h(px(38.))
-            .px(px(10.))
+            .occlude()
+            .max_w(px((geom.canvas_w - 16.0).max(80.0)))
+            .min_h(px(38.))
+            .px(px(8.))
+            .py(px(4.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(px(4.))
             .rounded(px(8.))
             .bg(rgb(palette.panel))
             .border_1()
@@ -7158,16 +7544,19 @@ impl Viewer {
             bar = bar
                 .child(
                     div()
+                        .id("annotation-font")
                         .h(px(26.))
-                        .px(px(8.))
+                        .px(px(4.))
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .rounded(px(5.))
                         .text_size(px(11.))
                         .text_color(rgb(palette.text))
-                        .child("微软雅黑")
-                        .child(disclosure_icon(false, 8., palette.faint)),
+                        .cursor(CursorStyle::PointingHand)
+                        .child(font_label)
+                        .child(disclosure_icon(false, 8., palette.muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.cycle_text_font(cx))),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)));
             for size in [24u32, 32, 48, 64] {
@@ -7199,33 +7588,35 @@ impl Viewer {
                         })),
                 );
             }
-            bar = bar.child(
-                div()
-                    .id("text-bold")
-                    .w(px(26.))
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(if text_bold {
-                        tint(palette.accent, 0.12)
-                    } else {
-                        Hsla::from(rgb(palette.panel))
-                    })
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(if text_bold {
-                        palette.accent
-                    } else {
-                        palette.text
-                    }))
-                    .cursor(CursorStyle::PointingHand)
-                    .child("B")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_text_bold(cx);
-                    })),
-            );
+            for (index, (label, name, active)) in [
+                ("B", "加粗", text_style.bold),
+                ("I", "斜体", text_style.italic),
+                ("U", "下划线", text_style.underline),
+                ("S", "删除线", text_style.strikethrough),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                bar = bar.child(
+                    div()
+                        .id(("annotation-text-style", index))
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(tint(palette.accent, if active { 0.14 } else { 0.0 }))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(if active { palette.accent } else { palette.text }))
+                        .cursor(CursorStyle::PointingHand)
+                        .tooltip(move |_, cx| cx.new(|_| EditTooltip(name, palette)).into())
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_text_style(index, cx)),
+                        ),
+                );
+            }
             bar = bar.child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)));
             for (label, color) in ANNOTATION_COLORS {
                 let active = color == active_color;
@@ -7250,24 +7641,48 @@ impl Viewer {
             }
             return Some(bar.into_any_element());
         }
-        bar = bar.child(
-            div()
-                .id("bar-line-style")
-                .h(px(26.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(5.))
-                .text_size(px(11.))
-                .text_color(rgb(palette.text))
-                .cursor(CursorStyle::PointingHand)
-                .child(if active_dashed { "虚线" } else { "实线" })
-                .child(disclosure_icon(false, 8., palette.faint))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_annotate_dashed(!active_dashed, cx);
-                })),
+        let shape_style = selected.map_or(
+            matches!(
+                editor.annotate_kind,
+                AnnotateKind::Rectangle | AnnotateKind::Ellipse
+            ),
+            |op| {
+                matches!(
+                    op,
+                    EditOp::AnnotateShape {
+                        shape: AnnotationShape::Rectangle | AnnotationShape::Ellipse,
+                        ..
+                    }
+                )
+            },
         );
+        let line_style = selected.map_or(
+            matches!(
+                editor.annotate_kind,
+                AnnotateKind::Line | AnnotateKind::Arrow
+            ),
+            |op| matches!(op, EditOp::AnnotateLine { .. }),
+        );
+        if shape_style || line_style {
+            bar = bar.child(
+                div()
+                    .id("bar-line-style")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.text))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(if active_dashed { "虚线" } else { "实线" })
+                    .child(disclosure_icon(false, 8., palette.faint))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotate_dashed(!active_dashed, cx);
+                    })),
+            );
+        }
         for width in ANNOTATION_WIDTHS {
             let active = width == active_width;
             bar = bar.child(
@@ -7298,40 +7713,42 @@ impl Viewer {
                     })),
             );
         }
-        bar = bar.child(
-            div()
-                .id("bar-fill")
-                .w(px(26.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .bg(if active_fill {
-                    tint(palette.accent, 0.12)
-                } else {
-                    Hsla::from(rgb(palette.panel))
-                })
-                .text_color(rgb(if active_fill {
-                    palette.accent
-                } else {
-                    palette.muted
-                }))
-                .cursor(CursorStyle::PointingHand)
-                .child(
-                    svg()
-                        .path(icons::icon_path("grid"))
-                        .size(px(14.))
-                        .text_color(rgb(if active_fill {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_annotate_fill(!active_fill, cx);
-                })),
-        );
+        if shape_style {
+            bar = bar.child(
+                div()
+                    .id("bar-fill")
+                    .w(px(26.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(if active_fill {
+                        tint(palette.accent, 0.12)
+                    } else {
+                        Hsla::from(rgb(palette.panel))
+                    })
+                    .text_color(rgb(if active_fill {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(
+                        svg()
+                            .path(icons::icon_path("grid"))
+                            .size(px(14.))
+                            .text_color(rgb(if active_fill {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_annotate_fill(!active_fill, cx);
+                    })),
+            );
+        }
         bar = bar.child(div().w(px(1.)).h(px(20.)).bg(rgb(palette.panel_border)));
         for (label, color) in ANNOTATION_COLORS {
             let active = color == active_color;
@@ -7363,7 +7780,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let editor = self.editor.as_ref()?;
-        if editor.tool != EditTool::Adjust || editor.crop.is_none() {
+        if !self.crop_controls_active() || editor.crop.is_none() {
             return None;
         }
         let geom = self.edit_geom()?;
@@ -7375,6 +7792,7 @@ impl Viewer {
                 .left(px(left.max(8.0)))
                 .top(px(top))
                 .h(px(34.))
+                .occlude()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -7396,7 +7814,7 @@ impl Viewer {
                         .text_color(rgb(palette.muted))
                         .cursor(CursorStyle::PointingHand)
                         .child("取消")
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_crop(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_crop(cx))),
                 )
                 .child(
                     div()
@@ -7430,7 +7848,7 @@ impl Viewer {
         if geom.scale <= 0.0 {
             return None;
         }
-        if editor.annotate_kind == AnnotateKind::Brush && editor.annotate_points.len() >= 2 {
+        if editor.annotate_kind == AnnotateKind::Brush && !editor.annotate_points.is_empty() {
             let points: Vec<(f32, f32)> = editor
                 .annotate_points
                 .iter()
@@ -7448,7 +7866,14 @@ impl Viewer {
                         canvas(
                             move |_, _, _| (),
                             move |_, _, window, _| {
-                                if let Some(path) = polyline_path(&points, width) {
+                                if let [point] = points.as_slice() {
+                                    let rect =
+                                        (point.0 - width / 2., point.1 - width / 2., width, width);
+                                    if let Some(path) = polygon_fill_path(CropShape::Ellipse, rect)
+                                    {
+                                        window.paint_path(path, color);
+                                    }
+                                } else if let Some(path) = polyline_path(&points, width) {
                                     window.paint_path(path, color);
                                 }
                             },
@@ -7461,8 +7886,59 @@ impl Viewer {
                     .into_any_element(),
             );
         }
+        if matches!(
+            editor.annotate_kind,
+            AnnotateKind::Line | AnnotateKind::Arrow
+        ) {
+            let (start, end) = (editor.annotate_drag?, editor.annotate_end?);
+            let (a, b) = (geom.image_to_screen(start), geom.image_to_screen(end));
+            let thickness = editor.annotate_thickness as f32;
+            let width = (thickness * geom.scale).max(1.0);
+            let wings = (editor.annotate_kind == AnnotateKind::Arrow).then(|| {
+                mira_core::edit::arrow_wings(start, end, thickness).map(|p| geom.image_to_screen(p))
+            });
+            let color = annotation_color(editor.annotate_color);
+            let dashed = editor.annotate_dashed;
+            return Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let length = (b.0 - a.0).hypot(b.1 - a.1);
+                        if dashed && length > 0.0 {
+                            let step = (width * 2.5).max(4.0);
+                            let point_at = |p: f32| {
+                                (
+                                    a.0 + (b.0 - a.0) * p / length,
+                                    a.1 + (b.1 - a.1) * p / length,
+                                )
+                            };
+                            let mut offset = 0.0;
+                            while offset < length {
+                                if let Some(path) = polyline_path(
+                                    &[point_at(offset), point_at((offset + step).min(length))],
+                                    width,
+                                ) {
+                                    window.paint_path(path, color);
+                                }
+                                offset += step * 2.0;
+                            }
+                        } else if let Some(path) = polyline_path(&[a, b], width) {
+                            window.paint_path(path, color);
+                        }
+                        if let Some(wings) = wings {
+                            if let Some(path) = polyline_path(&[wings[0], b, wings[1]], width) {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .size_full()
+                .into_any_element(),
+            );
+        }
         let rect = editor.annotate_rect?;
-        if rect.is_tiny() {
+        if rect.is_tiny() || editor.annotate_kind.is_point_tool() {
             return None;
         }
         let (sel_x, sel_y) = geom.image_to_screen((rect.x, rect.y));
@@ -7471,8 +7947,8 @@ impl Viewer {
         if sel_w < 1.0 || sel_h < 1.0 {
             return None;
         }
-        let shape = match editor.annotate_shape {
-            AnnotationShape::Ellipse => CropShape::Ellipse,
+        let shape = match editor.annotate_kind {
+            AnnotateKind::Ellipse => CropShape::Ellipse,
             _ => CropShape::Rectangle,
         };
         let color = annotation_color(editor.annotate_color);
@@ -7508,18 +7984,19 @@ impl Viewer {
         let editor = self.editor.as_ref()?;
         if editor.tool != EditTool::Add
             || !editor.add_open
-            || editor.add_section != AddSection::Annotate
+            || editor.add_section == AddSection::Mosaic
         {
             return None;
         }
         let index = editor.selected_annotation?;
-        let op = editor.doc.ops().get(index)?;
+        let op = editor.doc.annotation(index)?;
         let (x, y, w, h) = annotation_bounds(op)?;
         let geom = self.edit_geom()?;
         if geom.scale <= 0.0 || w <= 0.0 || h <= 0.0 {
             return None;
         }
-        let (sx, sy) = geom.image_to_screen((x, y));
+        let (dx, dy) = editor.annotation_move.map_or((0, 0), |(_, offset)| offset);
+        let (sx, sy) = geom.image_to_screen((x + dx as f32, y + dy as f32));
         let sw = w * geom.scale;
         let sh = h * geom.scale;
         let accent = rgb(palette.accent);
@@ -7539,20 +8016,6 @@ impl Viewer {
                             {
                                 window.paint_path(path, accent);
                             }
-                            for (hx, hy) in [
-                                (sx, sy),
-                                (sx + sw * 0.5, sy),
-                                (sx + sw, sy),
-                                (sx, sy + sh * 0.5),
-                                (sx + sw, sy + sh * 0.5),
-                                (sx, sy + sh),
-                                (sx + sw * 0.5, sy + sh),
-                                (sx + sw, sy + sh),
-                            ] {
-                                if let Some(path) = filled_square_path(hx, hy, 4.0) {
-                                    window.paint_path(path, accent);
-                                }
-                            }
                         },
                     )
                     .absolute()
@@ -7564,40 +8027,84 @@ impl Viewer {
         )
     }
 
-    fn render_mosaic_overlay(&self) -> Option<AnyElement> {
+    fn render_mosaic_overlay(&self, palette: Palette) -> Option<AnyElement> {
         let editor = self.editor.as_ref()?;
-        if editor.tool != EditTool::Add
-            || !editor.add_open
-            || editor.add_section != AddSection::Mosaic
+        let geom = self.edit_geom()?;
+        let repair = editor.tool == EditTool::Erase;
+        if !repair
+            && !(editor.tool == EditTool::Add
+                && editor.add_open
+                && editor.add_section == AddSection::Mosaic)
         {
             return None;
         }
-        let point = editor.mosaic_points.last()?;
-        let geom = self.edit_geom()?;
-        if geom.scale <= 0.0 {
-            return None;
-        }
-        let radius = editor.mosaic_size as f32 * geom.scale;
-        let diameter = (radius * 2.0).max(4.0);
-        let (cx, cy) = geom.image_to_screen((point.0, point.1));
-        Some(
-            div()
+        if repair && !editor.repair_eraser && matches!(editor.repair_mode, 1 | 2) {
+            let rect = editor.annotate_rect?;
+            let (x, y) = geom.image_to_screen((rect.x, rect.y));
+            let bounds = (x, y, rect.width * geom.scale, rect.height * geom.scale);
+            let shape = if editor.repair_mode == 1 {
+                CropShape::Rectangle
+            } else {
+                CropShape::Ellipse
+            };
+            return Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(path) = polygon_fill_path(shape, bounds) {
+                            window.paint_path(path, tint(palette.accent, 0.24));
+                        }
+                        if let Some(path) = shape_outline_path(shape, bounds, 1.0) {
+                            window.paint_path(path, rgb(palette.accent));
+                        }
+                    },
+                )
                 .absolute()
-                .left(px(cx - radius))
-                .top(px(cy - radius))
-                .w(px(diameter))
-                .h(px(diameter))
-                .rounded_full()
-                .border_1()
-                .border_color(rgba(0x495bf7ff))
-                .bg(rgba(0x495bf71c))
+                .size_full()
                 .into_any_element(),
+            );
+        }
+        let (x, y) = geom.image_to_screen(editor.mosaic_hover?);
+        let radius = if repair {
+            editor.repair_size.div_ceil(2)
+        } else {
+            editor.mosaic_radius()
+        };
+        let radius = (radius as f32 * geom.scale).max(2.0);
+        let stroke: Vec<_> = if repair {
+            editor
+                .mosaic_points
+                .iter()
+                .map(|point| geom.image_to_screen(*point))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(path) = polyline_path(&stroke, radius * 2.0) {
+                        window.paint_path(path, tint(palette.accent, 0.25));
+                    }
+                    if let Some(path) = shape_outline_path(
+                        CropShape::Ellipse,
+                        (x - radius, y - radius, radius * 2.0, radius * 2.0),
+                        1.0,
+                    ) {
+                        window.paint_path(path, rgb(palette.accent));
+                    }
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
         )
     }
 
     fn render_crop_overlay(&self, _palette: Palette) -> Option<AnyElement> {
         let editor = self.editor.as_ref()?;
-        if editor.tool != EditTool::Adjust {
+        if !self.crop_controls_active() {
             return None;
         }
         let crop = editor.crop?;
@@ -7891,12 +8398,14 @@ fn shape_hole_path(
     builder.build().ok()
 }
 
-fn filled_square_path(cx: f32, cy: f32, half: f32) -> Option<gpui::Path<Pixels>> {
-    let mut builder = PathBuilder::fill();
-    builder.move_to(point(px(cx - half), px(cy - half)));
-    builder.line_to(point(px(cx + half), px(cy - half)));
-    builder.line_to(point(px(cx + half), px(cy + half)));
-    builder.line_to(point(px(cx - half), px(cy + half)));
+fn polygon_fill_path(shape: CropShape, rect: (f32, f32, f32, f32)) -> Option<gpui::Path<Pixels>> {
+    let mut builder = gpui::PathBuilder::fill();
+    let points = shape_points(shape, rect);
+    let &(x, y) = points.first()?;
+    builder.move_to(point(px(x), px(y)));
+    for &(x, y) in &points[1..] {
+        builder.line_to(point(px(x), px(y)));
+    }
     builder.close();
     builder.build().ok()
 }
@@ -7948,99 +8457,23 @@ fn crop_handle_at(crop: CropRectF, point: (f32, f32), geom: EditGeom) -> Option<
     None
 }
 
-fn dimension_row(
-    label: &'static str,
-    value: u32,
-    active: bool,
-    input: Option<Entity<TextInput>>,
-    unit: ResizeUnit,
-    palette: Palette,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let display = unit.format(value);
-    let field: AnyElement = if active {
-        if let Some(input) = input {
-            div()
-                .flex_1()
-                .h(px(30.))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgb(palette.accent))
-                .bg(rgb(palette.bg))
-                .child(input)
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .h(px(30.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgb(palette.panel_border))
-                .text_size(px(11.))
-                .text_color(rgb(palette.text))
-                .child(display.clone())
-                .into_any_element()
-        }
-    } else {
-        div()
-            .id(if label == "宽" {
-                "edit-resize-width"
-            } else {
-                "edit-resize-height"
-            })
-            .flex_1()
-            .h(px(30.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(palette.panel_border))
-            .bg(rgb(palette.bg))
-            .text_size(px(11.))
-            .text_color(rgb(palette.text))
-            .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.border_color(rgb(palette.accent)))
-            .child(display)
-            .on_click(listener)
-            .into_any_element()
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .w(px(20.))
-                .text_size(px(10.))
-                .text_color(rgb(palette.muted))
-                .child(label),
-        )
-        .child(field)
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(rgb(palette.faint))
-                .child(unit.label()),
-        )
-        .into_any_element()
-}
-
 fn edit_icon_action(
     id: &'static str,
     icon: &'static str,
     palette: Palette,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = match icon {
+        "rotate-left" => "向左旋转 90°",
+        "rotate" => "向右旋转 90°",
+        "flip-h" => "水平翻转",
+        "flip-v" => "垂直翻转",
+        _ => icon,
+    };
     div()
         .id(id)
+        .tooltip(move |_, cx| cx.new(|_| EditTooltip(label, palette)).into())
+        .min_w(px(20.))
         .flex_1()
         .h(px(34.))
         .flex()
@@ -8068,17 +8501,6 @@ fn edit_icon_action(
 
 pub(crate) fn tint(color: u32, factor: f32) -> Hsla {
     Hsla::from(rgb(color)).opacity(factor)
-}
-
-fn info_row(label: &'static str, value: &str, palette: Palette) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_size(px(11.))
-        .child(div().text_color(rgb(palette.muted)).child(label))
-        .child(div().text_color(rgb(palette.text)).child(value.to_owned()))
-        .into_any_element()
 }
 
 fn window_button(
@@ -8120,6 +8542,23 @@ fn window_button(
         .into_any_element()
 }
 
+struct EditTooltip(&'static str, Palette);
+
+impl gpui::Render for EditTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(self.1.panel))
+            .border_1()
+            .border_color(rgb(self.1.panel_border))
+            .text_size(px(12.))
+            .text_color(rgb(self.1.text))
+            .child(self.0)
+    }
+}
+
 fn disclosure_icon(open: bool, size: f32, color: u32) -> AnyElement {
     svg()
         .path(icons::icon_path(if open {
@@ -8139,8 +8578,14 @@ fn bar_icon(
     palette: Palette,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = match icon {
+        "undo" => "撤销 (Ctrl+Z)",
+        "redo" => "重做 (Ctrl+Y)",
+        _ => icon,
+    };
     let mut button = div()
         .id(id)
+        .tooltip(move |_, cx| cx.new(|_| EditTooltip(label, palette)).into())
         .w(px(30.))
         .h(px(30.))
         .flex()
@@ -8257,7 +8702,7 @@ mod tests {
             color: [255, 255, 255, 255],
             angle_tenths: 0,
             opacity: 100,
-            bold: false,
+            style: mira_core::edit::TextStyle::default(),
         };
         let (x, y, w, h) = annotation_bounds(&op).unwrap();
         assert!(w >= 64.0 && h >= 32.0);

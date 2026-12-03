@@ -1,13 +1,12 @@
-//! 编辑文档：源图 + 操作栈 + 撤销/重做。
-//!
-//! E0 只实现裁剪，但文档结构按后续旋转/标注/调色扩展：所有操作都是
-//! `EditOp`，撤销时从源图重放，避免为每一步克隆整张图。
+//! 编辑文档保留源图与操作历史，撤销时重放操作。
 
 pub mod export;
+mod repair;
+pub use repair::RepairRegion;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage, imageops};
 
 use crate::{Error, Result};
@@ -49,11 +48,11 @@ impl CropRect {
     }
 
     fn right(self) -> u32 {
-        self.x + self.width
+        self.x.saturating_add(self.width)
     }
 
     fn bottom(self) -> u32 {
-        self.y + self.height
+        self.y.saturating_add(self.height)
     }
 
     fn fits(self, image: (u32, u32)) -> bool {
@@ -121,13 +120,44 @@ pub enum EditOp {
         color: [u8; 4],
         thickness: u32,
     },
+    AnnotateLine {
+        start: (u32, u32),
+        end: (u32, u32),
+        arrow: bool,
+        color: [u8; 4],
+        thickness: u32,
+        dashed: bool,
+    },
+    AnnotationNumber {
+        rect: CropRect,
+        number: u32,
+        color: [u8; 4],
+        thickness: u32,
+    },
     /// 将矩形区域像素化（马赛克），块越大遮挡越强。
-    Mosaic { rect: CropRect, block: u32 },
+    Mosaic {
+        rect: CropRect,
+        block: u32,
+    },
     /// 画笔式马赛克：在圆形笔触覆盖的像素上做块状平均。
     MosaicBrush {
         points: Vec<(u32, u32)>,
         radius: u32,
         block: u32,
+    },
+    MosaicErase {
+        points: Vec<(u32, u32)>,
+        radius: u32,
+    },
+    LocalRepair(RepairRegion),
+    RestoreRepair {
+        points: Vec<(u32, u32)>,
+        radius: u32,
+    },
+    OverlayImage {
+        x: u32,
+        y: u32,
+        pixels: Arc<RgbaImage>,
     },
     /// 把一块预先截取的像素贴回原处；马赛克橡皮用它恢复涂抹前的像素。
     PastePatch {
@@ -147,14 +177,22 @@ pub enum EditOp {
         color: [u8; 4],
         angle_tenths: i32,
         opacity: u8,
-        bold: bool,
+        style: TextStyle,
     },
     /// 水印：按参数把文字平铺或单次盖在整张图上。
     Watermark(WatermarkParams),
     /// 删除历史里的一条标注；只在重建历史时生效，不直接改动像素。
-    RemoveAnnotation { target: usize },
+    RemoveAnnotation {
+        target: usize,
+    },
+    ReplaceAnnotation {
+        target: usize,
+        op: Box<EditOp>,
+    },
     /// 任意角度旋转（顺时针为正，画布随之扩大，空出的角落保持透明）。
-    RotateFree { angle_tenths: i32 },
+    RotateFree {
+        angle_tenths: i32,
+    },
 }
 
 /// 调色参数。滤镜索引对应应用层的「基础」滤镜顺序（0 = 原图）。
@@ -185,6 +223,25 @@ impl Default for ToneParams {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StampBorder {
+    Ring,
+    DashedRing,
+    Diamond,
+    Triangle,
+    Oval,
+    DashedFrame,
+    DoubleLine,
+}
+
 /// 水印参数。字号、透明度、角度、间距都允许实时调整。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatermarkParams {
@@ -198,6 +255,7 @@ pub struct WatermarkParams {
     pub spacing: u32,
     pub tile: bool,
     pub bold: bool,
+    pub border: Option<StampBorder>,
 }
 
 /// 输出图允许的最大像素数，避免误输入把内存打爆。
@@ -454,6 +512,15 @@ fn draw_line_dashed(
     }
 }
 
+pub fn arrow_wings(start: (f32, f32), end: (f32, f32), thickness: f32) -> [(f32, f32); 2] {
+    let delta = (end.0 - start.0, end.1 - start.1);
+    let length = delta.0.hypot(delta.1).max(f32::EPSILON);
+    let unit = (delta.0 / length, delta.1 / length);
+    let head = (thickness * 5.0).max(10.0).min(length * 0.4);
+    let base = (end.0 - unit.0 * head, end.1 - unit.1 * head);
+    [-0.5, 0.5].map(|side| (base.0 - unit.1 * head * side, base.1 + unit.0 * head * side))
+}
+
 fn draw_polyline(image: &mut RgbaImage, points: &[(f32, f32)], thickness: u32, color: [u8; 4]) {
     for pair in points.windows(2) {
         draw_line(image, pair[0], pair[1], thickness, color);
@@ -516,8 +583,12 @@ fn annotate_stroke(
     color: [u8; 4],
     thickness: u32,
 ) -> Result<RgbaImage> {
-    if points.len() < 2 {
-        return Err(Error::Edit("手绘至少需要两个点".to_owned()));
+    if points.is_empty()
+        || points
+            .iter()
+            .any(|&(x, y)| x >= image.width() || y >= image.height())
+    {
+        return Err(Error::Edit("手绘笔触超出图像或为空".to_owned()));
     }
     if thickness == 0 || thickness > MAX_ANNOTATION_THICKNESS {
         return Err(Error::Edit(format!(
@@ -530,7 +601,11 @@ fn annotate_stroke(
         .iter()
         .map(|(x, y)| (*x as f32 + 0.5, *y as f32 + 0.5))
         .collect();
-    draw_polyline(&mut out, &points, thickness, color);
+    if let [point] = points.as_slice() {
+        draw_disc(&mut out, point.0, point.1, thickness as f32 * 0.5, color);
+    } else {
+        draw_polyline(&mut out, &points, thickness, color);
+    }
     Ok(out)
 }
 
@@ -620,30 +695,8 @@ fn annotate_shape(
                 color,
                 dashed,
             );
-            let dx = right - left;
-            let dy = bottom - top;
-            let length = (dx * dx + dy * dy).sqrt();
-            if length > 1.0 {
-                let ux = dx / length;
-                let uy = dy / length;
-                let head = (t * 5.0).clamp(10.0, length * 0.4);
-                let wing = head * 0.5;
-                let base = (right - ux * head, bottom - uy * head);
-                // 开放 V 形箭头，对齐 Kubai 线性箭头，不用实心三角。
-                draw_line(
-                    &mut out,
-                    (base.0 - uy * wing, base.1 + ux * wing),
-                    (right, bottom),
-                    thickness,
-                    color,
-                );
-                draw_line(
-                    &mut out,
-                    (base.0 + uy * wing, base.1 - ux * wing),
-                    (right, bottom),
-                    thickness,
-                    color,
-                );
+            for wing in arrow_wings((left, top), (right, bottom), t) {
+                draw_line(&mut out, wing, (right, bottom), thickness, color);
             }
         }
         AnnotationShape::Cross => {
@@ -747,6 +800,66 @@ pub const MAX_MOSAIC_BLOCK: u32 = 128;
 /// 马赛克画笔半径上限（图像像素）。
 pub const MAX_MOSAIC_RADIUS: u32 = 100;
 
+fn annotation_number(
+    image: &RgbaImage,
+    rect: CropRect,
+    number: u32,
+    color: [u8; 4],
+    thickness: u32,
+) -> RgbaImage {
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 7, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 1, 1, 1],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    let mut out = image.clone();
+    let diameter = rect.width.min(rect.height) as f32;
+    let center = (
+        rect.x as f32 + rect.width as f32 / 2.0,
+        rect.y as f32 + rect.height as f32 / 2.0,
+    );
+    let border = thickness.min((diameter / 8.0).max(1.0) as u32);
+    draw_arc(
+        &mut out,
+        center,
+        diameter * 0.43,
+        0.0,
+        std::f32::consts::TAU,
+        border,
+        color,
+    );
+    let text = number.to_string();
+    let columns = text.len() * 4 - 1;
+    let cell = (diameter * 0.55 / columns.max(5) as f32).max(0.5);
+    let origin = (
+        center.0 - columns as f32 * cell / 2.0,
+        center.1 - 2.5 * cell,
+    );
+    for (digit, ch) in text.bytes().enumerate() {
+        for (row, mask) in DIGITS[usize::from(ch - b'0')].iter().enumerate() {
+            for column in 0..3 {
+                if mask & (4 >> column) != 0 {
+                    draw_disc(
+                        &mut out,
+                        origin.0 + (digit * 4 + column) as f32 * cell + cell / 2.0,
+                        origin.1 + row as f32 * cell + cell / 2.0,
+                        cell * 0.66,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 fn mosaic(image: &RgbaImage, rect: CropRect, block: u32) -> Result<RgbaImage> {
     if !rect.fits((image.width(), image.height())) {
         return Err(Error::Edit("马赛克区域超出图像".to_owned()));
@@ -790,89 +903,108 @@ fn mosaic(image: &RgbaImage, rect: CropRect, block: u32) -> Result<RgbaImage> {
     Ok(out)
 }
 
-fn mosaic_brush(
+fn brush_spans(
+    dimensions: (u32, u32),
+    points: &[(u32, u32)],
+    radius: u32,
+    mut visit: impl FnMut(u32, u32, u32),
+) {
+    let mut stamp = |(x, y): (i64, i64)| {
+        let r = i64::from(radius);
+        for py in (y - r).max(0)..=(y + r).min(i64::from(dimensions.1) - 1) {
+            let reach = ((r * r - (py - y).pow(2)) as f64).sqrt() as i64;
+            let left = (x - reach).max(0);
+            let right = (x + reach).min(i64::from(dimensions.0) - 1);
+            if left <= right {
+                visit(py as u32, left as u32, right as u32);
+            }
+        }
+    };
+    let Some(&(x, y)) = points.first() else {
+        return;
+    };
+    stamp((i64::from(x), i64::from(y)));
+    for pair in points.windows(2) {
+        let (x, y) = (f64::from(pair[0].0), f64::from(pair[0].1));
+        let (dx, dy) = (f64::from(pair[1].0) - x, f64::from(pair[1].1) - y);
+        let spacing = f64::from((radius / 3).max(1));
+        let steps = (dx.hypot(dy) / spacing).ceil() as u32;
+        for step in 1..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            stamp(((x + dx * t).round() as i64, (y + dy * t).round() as i64));
+        }
+    }
+}
+
+pub fn mosaic_preview(
     image: &RgbaImage,
+    clear: Option<&RgbaImage>,
     points: &[(u32, u32)],
     radius: u32,
     block: u32,
 ) -> Result<RgbaImage> {
-    if points.is_empty() {
-        return Err(Error::Edit("马赛克笔触为空".to_owned()));
+    if points.is_empty()
+        || points
+            .iter()
+            .any(|&(x, y)| x >= image.width() || y >= image.height())
+    {
+        return Err(Error::Edit("马赛克笔触超出图像或为空".to_owned()));
     }
     if !(1..=MAX_MOSAIC_RADIUS).contains(&radius) {
         return Err(Error::Edit(format!(
-            "马赛克画笔大小需要在 1–{} 像素之间",
-            MAX_MOSAIC_RADIUS
+            "马赛克半径需要在 1–{MAX_MOSAIC_RADIUS} 像素之间"
         )));
     }
     if !(2..=MAX_MOSAIC_BLOCK).contains(&block) {
         return Err(Error::Edit(format!(
-            "马赛克块需要在 2–{} 像素之间",
-            MAX_MOSAIC_BLOCK
+            "马赛克块需要在 2–{MAX_MOSAIC_BLOCK} 像素之间"
         )));
     }
-    if image.width() == 0 || image.height() == 0 {
-        return Err(Error::Edit("图像尺寸为 0".to_owned()));
-    }
-
     let mut out = image.clone();
-    let radius_i = radius as i64;
-    let block_i = block.max(2) as i64;
-    for &(point_x, point_y) in points {
-        if point_x as u32 >= image.width() || point_y as u32 >= image.height() {
-            continue;
+    if let Some(clear) = clear {
+        if clear.dimensions() != image.dimensions() {
+            return Err(Error::Edit("马赛克橡皮的图像尺寸不匹配".to_owned()));
         }
-        let point_x = point_x as i64;
-        let point_y = point_y as i64;
-        let left = (point_x - radius_i).max(0);
-        let top = (point_y - radius_i).max(0);
-        let right = (point_x + radius_i).min(image.width() as i64 - 1);
-        let bottom = (point_y + radius_i).min(image.height() as i64 - 1);
-        if left > right || top > bottom {
-            continue;
-        }
-
-        // 按固定网格切块，保证同一笔触内相邻块不会互相污染。
-        let grid_left = left.div_euclid(block_i) * block_i;
-        let grid_top = top.div_euclid(block_i) * block_i;
-        let mut by = grid_top;
-        while by <= bottom {
-            let y_end = (by + block_i).min(image.height() as i64);
-            let mut bx = grid_left;
-            while bx <= right {
-                let x_end = (bx + block_i).min(image.width() as i64);
-                let mut sums = [0u64; 4];
-                let mut count = 0u64;
-                for y in by..y_end {
-                    for x in bx..x_end {
-                        let pixel = image.get_pixel(x as u32, y as u32);
-                        for channel in 0..4 {
-                            sums[channel] += u64::from(pixel[channel]);
-                        }
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    let avg = sums.map(|sum| (sum / count) as u8);
-                    for y in by..y_end {
-                        for x in bx..x_end {
-                            let dx = x - point_x;
-                            let dy = y - point_y;
-                            if dx * dx + dy * dy <= radius_i * radius_i {
-                                out.put_pixel(x as u32, y as u32, Rgba(avg));
-                            }
-                        }
-                    }
-                }
-                bx += block_i;
-            }
-            by += block_i;
-        }
+        brush_spans(image.dimensions(), points, radius, |y, left, right| {
+            let start = ((y as usize * image.width() as usize) + left as usize) * 4;
+            let end = start + (right - left + 1) as usize * 4;
+            out.as_mut()[start..end].copy_from_slice(&clear.as_raw()[start..end]);
+        });
+        return Ok(out);
     }
+
+    let mut blocks = HashMap::new();
+    brush_spans(image.dimensions(), points, radius, |y, left, right| {
+        for bx in left / block..=right / block {
+            let by = y / block;
+            let color = blocks.entry((bx, by)).or_insert_with(|| {
+                let mut sums = [0u64; 3];
+                let mut weight = 0u64;
+                let x0 = bx * block;
+                let y0 = by * block;
+                for sy in y0..y0.saturating_add(block).min(image.height()) {
+                    for sx in x0..x0.saturating_add(block).min(image.width()) {
+                        let pixel = image.get_pixel(sx, sy);
+                        let alpha = u64::from(pixel[3]);
+                        for channel in 0..3 {
+                            sums[channel] += u64::from(pixel[channel]) * alpha;
+                        }
+                        weight += alpha;
+                    }
+                }
+                sums.map(|sum| (sum / weight.max(1)) as u8)
+            });
+            let block_left = bx * block;
+            for x in left.max(block_left)..=right.min(block_left.saturating_add(block - 1)) {
+                let alpha = image.get_pixel(x, y)[3];
+                out.put_pixel(x, y, Rgba([color[0], color[1], color[2], alpha]));
+            }
+        }
+    });
     Ok(out)
 }
 
-fn tone(image: &RgbaImage, params: &ToneParams) -> Result<RgbaImage> {
+pub fn tone_preview(image: &RgbaImage, params: &ToneParams) -> Result<RgbaImage> {
     if params.filter > 23 {
         return Err(Error::Edit("滤镜索引超出范围".to_owned()));
     }
@@ -1085,72 +1217,11 @@ fn draw_text(
     color: [u8; 4],
     angle_tenths: i32,
     opacity: u8,
-    bold: bool,
+    style: TextStyle,
 ) -> Result<RgbaImage> {
-    if text.trim().is_empty() {
-        return Err(Error::Edit("文字内容不能为空".to_owned()));
-    }
-    if size == 0 || size > 4096 {
-        return Err(Error::Edit("字号需要在 1–4096 之间".to_owned()));
-    }
-    let font = FontVec::try_from_vec_and_index(font_data.to_vec(), font_index)
-        .map_err(|_| Error::Edit("字体解析失败".to_owned()))?;
-    let scale = PxScale::from(size as f32);
-    let scaled = font.as_scaled(scale);
-    let advance: f32 = text
-        .chars()
-        .map(|character| scaled.h_advance(font.glyph_id(character)))
-        .sum();
-    let pad = 8.0f32;
-    let ascent = scaled.ascent();
-    let descent = scaled.descent();
-    let temp_width = (advance.ceil() as u32).saturating_add((pad * 2.0) as u32).max(1);
-    let temp_height = ((ascent - descent).ceil() as u32)
-        .saturating_add((pad * 2.0) as u32)
-        .max(1);
-    let mut temp = RgbaImage::new(temp_width, temp_height);
-    let mut caret = pad;
-    let alpha_scale = f32::from(color[3]) / 255.0 * f32::from(opacity) / 100.0;
-    for character in text.chars() {
-        let glyph_id = font.glyph_id(character);
-        let glyph =
-            glyph_id.with_scale_and_position(scale, ab_glyph::point(caret, pad + ascent));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            let offsets: &[(i32, i32)] = if bold {
-                &[(0, 0), (1, 0), (0, 1), (1, 1)]
-            } else {
-                &[(0, 0)]
-            };
-            for (offset_x, offset_y) in offsets {
-                outlined.draw(|gx, gy, coverage| {
-                    let px = bounds.min.x as i32 + gx as i32 + offset_x;
-                    let py = bounds.min.y as i32 + gy as i32 + offset_y;
-                    if px < 0
-                        || py < 0
-                        || px >= temp_width as i32
-                        || py >= temp_height as i32
-                    {
-                        return;
-                    }
-                    let alpha = (coverage * alpha_scale * 255.0).round().clamp(0.0, 255.0) as u8;
-                    if alpha == 0 {
-                        return;
-                    }
-                    let existing = temp.get_pixel(px as u32, py as u32)[3];
-                    temp.put_pixel(
-                        px as u32,
-                        py as u32,
-                        Rgba([color[0], color[1], color[2], alpha.max(existing)]),
-                    );
-                });
-            }
-        }
-        caret += scaled.h_advance(glyph_id);
-    }
-
+    let bitmap = rasterize_text(font_data, font_index, text, size, color, opacity, style)?;
     let mut out = image.clone();
-    stamp_text_bitmap(&mut out, &temp, x, y, angle_tenths);
+    stamp_text_bitmap(&mut out, &bitmap, x, y, angle_tenths);
     Ok(out)
 }
 
@@ -1192,67 +1263,163 @@ fn stamp_text_bitmap(out: &mut RgbaImage, temp: &RgbaImage, x: i32, y: i32, angl
 
 /// 把文字栅格化成一块可重复盖印的位图。
 fn rasterize_text(
-    font: &FontVec,
+    font_data: &[u8],
+    font_index: u32,
     text: &str,
     size: u32,
     color: [u8; 4],
     opacity: u8,
-    bold: bool,
-) -> RgbaImage {
+    style: TextStyle,
+) -> Result<RgbaImage> {
+    if text.trim().is_empty() {
+        return Err(Error::Edit("文字内容不能为空".to_owned()));
+    }
+    if !(1..=4096).contains(&size) {
+        return Err(Error::Edit("字号需要在 1–4096 之间".to_owned()));
+    }
+    let font = FontRef::try_from_slice_and_index(font_data, font_index)
+        .map_err(|_| Error::Edit("字体解析失败".to_owned()))?;
     let scale = PxScale::from(size as f32);
     let scaled = font.as_scaled(scale);
     let advance: f32 = text
         .chars()
-        .map(|character| scaled.h_advance(font.glyph_id(character)))
+        .map(|ch| scaled.h_advance(font.glyph_id(ch)))
         .sum();
-    let pad = 8.0f32;
+    let pad = 4.0;
     let ascent = scaled.ascent();
     let descent = scaled.descent();
-    let temp_width = (advance.ceil() as u32)
-        .saturating_add((pad * 2.0) as u32)
-        .saturating_add(if bold { 2 } else { 0 })
-        .max(1);
-    let temp_height = ((ascent - descent).ceil() as u32)
-        .saturating_add((pad * 2.0) as u32)
-        .max(1);
-    let mut temp = RgbaImage::new(temp_width, temp_height);
-    let alpha_scale = f32::from(color[3]) / 255.0 * f32::from(opacity) / 100.0;
-    for pass in 0..if bold { 2 } else { 1 } {
-        let mut caret = pad + pass as f32;
-        for character in text.chars() {
-            let glyph_id = font.glyph_id(character);
-            let glyph =
-                glyph_id.with_scale_and_position(scale, ab_glyph::point(caret, pad + ascent));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, coverage| {
-                    let px = bounds.min.x as i32 + gx as i32;
-                    let py = bounds.min.y as i32 + gy as i32;
-                    if px < 0
-                        || py < 0
-                        || px >= temp_width as i32
-                        || py >= temp_height as i32
-                    {
-                        return;
+    let baseline = pad + ascent;
+    let italic_width = if style.italic { ascent * 0.22 } else { 0.0 };
+    let width = (advance + pad * 2.0 + italic_width).ceil() as u32;
+    let height = (ascent - descent + pad * 2.0).ceil() as u32;
+    if u64::from(width) * u64::from(height) > MAX_OUTPUT_PIXELS {
+        return Err(Error::Edit("文字过长，请缩短文字或减小字号".to_owned()));
+    }
+    let mut bitmap = RgbaImage::new(width, height);
+    let alpha = f32::from(color[3]) * f32::from(opacity) / 100.0;
+    let mut caret = pad;
+    for ch in text.chars() {
+        let id = font.glyph_id(ch);
+        let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
+        if let Some(outline) = font.outline_glyph(glyph) {
+            let bounds = outline.px_bounds();
+            outline.draw(|x, y, coverage| {
+                let mut x = bounds.min.x as i32 + x as i32;
+                let y = bounds.min.y as i32 + y as i32;
+                if style.italic {
+                    x += ((baseline - y as f32) * 0.22).round() as i32;
+                }
+                for offset in 0..=i32::from(style.bold) {
+                    let x = x + offset;
+                    if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                        let pixel = bitmap.get_pixel_mut(x as u32, y as u32);
+                        let alpha = (coverage * alpha).round() as u8;
+                        *pixel = Rgba([color[0], color[1], color[2], pixel[3].max(alpha)]);
                     }
-                    let alpha =
-                        (coverage * alpha_scale * 255.0).round().clamp(0.0, 255.0) as u8;
-                    if alpha == 0 {
-                        return;
-                    }
-                    let current = temp.get_pixel(px as u32, py as u32);
-                    let alpha = (u16::from(alpha) + u16::from(current[3])).min(255) as u8;
-                    temp.put_pixel(
-                        px as u32,
-                        py as u32,
-                        Rgba([color[0], color[1], color[2], alpha]),
-                    );
-                });
-            }
-            caret += scaled.h_advance(glyph_id);
+                }
+            });
+        }
+        caret += scaled.h_advance(id);
+    }
+    let decoration = [color[0], color[1], color[2], alpha.round() as u8];
+    let stroke = (size / 16).max(1);
+    for (enabled, y) in [
+        (style.underline, baseline + size as f32 * 0.10),
+        (style.strikethrough, baseline - ascent * 0.32),
+    ] {
+        if enabled {
+            draw_line(
+                &mut bitmap,
+                (pad, y),
+                (pad + advance, y),
+                stroke,
+                decoration,
+            );
         }
     }
-    temp
+    Ok(bitmap)
+}
+
+fn watermark_stamp(text: RgbaImage, params: &WatermarkParams, border: StampBorder) -> RgbaImage {
+    let width = text.width() * 3 / 2;
+    let height = (text.height() * 2).max(width * 3 / 5);
+    let pad = (params.size / 8).max(2) as f32;
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let mut image = RgbaImage::new(width, height);
+    let color = [
+        params.color[0],
+        params.color[1],
+        params.color[2],
+        (u16::from(params.color[3]) * u16::from(params.opacity) / 100) as u8,
+    ];
+    let thickness = (params.size / 14).max(1);
+    let mut outline = |points: &[(f32, f32)], dashed| {
+        for pair in points.windows(2) {
+            draw_line_dashed(&mut image, pair[0], pair[1], thickness, color, dashed);
+        }
+    };
+    match border {
+        StampBorder::Ring | StampBorder::DashedRing | StampBorder::Oval => {
+            let rx = cx - pad;
+            let ry = if border == StampBorder::Oval {
+                cy * 0.75
+            } else {
+                cy - pad
+            };
+            let points: Vec<_> = (0..=72)
+                .map(|step| {
+                    let angle = step as f32 * std::f32::consts::TAU / 72.0;
+                    (cx + rx * angle.cos(), cy + ry * angle.sin())
+                })
+                .collect();
+            for (index, pair) in points.windows(2).enumerate() {
+                if border != StampBorder::DashedRing || (index / 3) % 2 == 0 {
+                    draw_line(&mut image, pair[0], pair[1], thickness, color);
+                }
+            }
+        }
+        StampBorder::Diamond => outline(
+            &[
+                (cx, pad),
+                (w - pad, cy),
+                (cx, h - pad),
+                (pad, cy),
+                (cx, pad),
+            ],
+            false,
+        ),
+        StampBorder::Triangle => outline(
+            &[(pad, pad), (w - pad, pad), (cx, h - pad), (pad, pad)],
+            false,
+        ),
+        StampBorder::DashedFrame => outline(
+            &[
+                (pad, pad),
+                (w - pad, pad),
+                (w - pad, h - pad),
+                (pad, h - pad),
+                (pad, pad),
+            ],
+            true,
+        ),
+        StampBorder::DoubleLine => {
+            outline(&[(pad, pad), (w - pad, pad)], false);
+            outline(&[(pad, h - pad), (w - pad, h - pad)], false);
+        }
+    }
+    let y = if border == StampBorder::Triangle {
+        height / 3
+    } else {
+        height / 2
+    };
+    imageops::overlay(
+        &mut image,
+        &text,
+        i64::from((width - text.width()) / 2),
+        i64::from(y.saturating_sub(text.height() / 2)),
+    );
+    image
 }
 
 fn watermark_text(image: &RgbaImage, params: &WatermarkParams) -> Result<RgbaImage> {
@@ -1265,16 +1432,22 @@ fn watermark_text(image: &RgbaImage, params: &WatermarkParams) -> Result<RgbaIma
     if params.spacing > 1000 {
         return Err(Error::Edit("水印间距不能超过 1000".to_owned()));
     }
-    let font = FontVec::try_from_vec_and_index(params.font.as_ref().clone(), params.font_index)
-        .map_err(|_| Error::Edit("字体解析失败".to_owned()))?;
     let temp = rasterize_text(
-        &font,
+        &params.font,
+        params.font_index,
         &params.text,
         params.size,
         params.color,
         params.opacity,
-        params.bold,
-    );
+        TextStyle {
+            bold: params.bold,
+            ..TextStyle::default()
+        },
+    )?;
+    let temp = match params.border {
+        Some(border) => watermark_stamp(temp, params, border),
+        None => temp,
+    };
     let mut out = image.clone();
     if params.tile {
         let step_x = (temp.width() + params.spacing).max(1) as i32;
@@ -1304,17 +1477,7 @@ fn blend_image_pixel(image: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
     if x < 0 || y < 0 || x >= image.width() as i32 || y >= image.height() as i32 || src[3] == 0 {
         return;
     }
-    let alpha = f32::from(src[3]) / 255.0;
-    let dst = image.get_pixel_mut(x as u32, y as u32);
-    for channel in 0..3 {
-        dst[channel] = (f32::from(src[channel]) * alpha
-            + f32::from(dst[channel]) * (1.0 - alpha))
-            .round()
-            .clamp(0.0, 255.0) as u8;
-    }
-    dst[3] = (f32::from(src[3]) + f32::from(dst[3]) * (1.0 - alpha))
-        .round()
-        .clamp(0.0, 255.0) as u8;
+    blend_pixel(image.get_pixel_mut(x as u32, y as u32), src.0);
 }
 
 impl EditOp {
@@ -1372,13 +1535,66 @@ impl EditOp {
                 color,
                 thickness,
             } => annotate_stroke(image, &points, color, thickness),
+            EditOp::AnnotateLine {
+                start,
+                end,
+                arrow,
+                color,
+                thickness,
+                dashed,
+            } => {
+                if !(1..=MAX_ANNOTATION_THICKNESS).contains(&thickness)
+                    || [start, end]
+                        .iter()
+                        .any(|&(x, y)| x >= image.width() || y >= image.height())
+                {
+                    return Err(Error::Edit("标注端点或线宽超出范围".to_owned()));
+                }
+                let mut out = image.clone();
+                let [start, end] = [start, end].map(|(x, y)| (x as f32 + 0.5, y as f32 + 0.5));
+                draw_line_dashed(&mut out, start, end, thickness, color, dashed);
+                if arrow {
+                    for wing in arrow_wings(start, end, thickness as f32) {
+                        draw_line(&mut out, wing, end, thickness, color);
+                    }
+                }
+                Ok(out)
+            }
+            EditOp::AnnotationNumber {
+                rect,
+                number,
+                color,
+                thickness,
+            } => {
+                if !rect.fits(image.dimensions())
+                    || !(1..=MAX_ANNOTATION_THICKNESS).contains(&thickness)
+                {
+                    return Err(Error::Edit("序号区域或线宽超出范围".to_owned()));
+                }
+                Ok(annotation_number(image, rect, number, color, thickness))
+            }
             EditOp::Mosaic { rect, block } => mosaic(image, rect, block),
             EditOp::MosaicBrush {
                 points,
                 radius,
                 block,
-            } => mosaic_brush(image, &points, radius, block),
-            EditOp::Tone(params) => tone(image, &params),
+            } => mosaic_preview(image, None, &points, radius, block),
+            EditOp::OverlayImage { x, y, pixels } => {
+                let mut out = image.clone();
+                for (dx, dy, pixel) in pixels.enumerate_pixels() {
+                    if let Some(target) =
+                        out.get_pixel_mut_checked(x.saturating_add(dx), y.saturating_add(dy))
+                    {
+                        blend_pixel(target, pixel.0);
+                    }
+                }
+                Ok(out)
+            }
+            EditOp::LocalRepair(region) => repair::apply(image, &region),
+            EditOp::MosaicErase { .. }
+            | EditOp::RestoreRepair { .. }
+            | EditOp::ReplaceAnnotation { .. } => Err(Error::Edit("该操作需要编辑历史".to_owned())),
+            EditOp::Tone(params) => tone_preview(image, &params),
             EditOp::Watermark(params) => watermark_text(image, &params),
             EditOp::RemoveAnnotation { .. } => Ok(image.clone()),
             EditOp::RotateFree { angle_tenths } => rotate_free(image, angle_tenths),
@@ -1392,7 +1608,7 @@ impl EditOp {
                 color,
                 angle_tenths,
                 opacity,
-                bold,
+                style,
             } => draw_text(
                 image,
                 &text,
@@ -1404,7 +1620,7 @@ impl EditOp {
                 color,
                 angle_tenths,
                 opacity,
-                bold,
+                style,
             ),
             EditOp::PastePatch { rect, pixels } => {
                 if !rect.fits((image.width(), image.height())) {
@@ -1451,7 +1667,10 @@ impl EditOp {
     }
 }
 
-/// 编辑会话。源图始终保留，`working` 是当前预览/导出结果。
+const SKIP_MOSAIC: usize = 1;
+const SKIP_REPAIR: usize = 2;
+
+/// 编辑会话。源图始终保留，working 是当前预览/导出结果。
 pub struct EditDoc {
     source: RgbaImage,
     working: RgbaImage,
@@ -1508,101 +1727,278 @@ impl EditDoc {
         &self.ops
     }
 
-    pub fn apply(&mut self, op: EditOp) -> Result<()> {
-        if matches!(op, EditOp::RemoveAnnotation { .. }) {
-            self.ops.push(op);
-            self.redo.clear();
-            return self.rebuild();
+    pub fn annotation(&self, index: usize) -> Option<&EditOp> {
+        let mut op = self.ops.get(index)?;
+        if !Self::is_annotation(op) {
+            return None;
         }
-        let next = op.clone().apply(&self.working)?;
-        self.working = next;
-        self.ops.push(op);
-        self.redo.clear();
+        for change in &self.ops[index + 1..] {
+            match change {
+                EditOp::RemoveAnnotation { target } if *target == index => return None,
+                EditOp::ReplaceAnnotation {
+                    target,
+                    op: replacement,
+                } if *target == index => op = replacement,
+                _ => {}
+            }
+        }
+        Some(op)
+    }
+
+    pub fn annotations(&self) -> impl Iterator<Item = (usize, &EditOp)> + '_ {
+        let start = self
+            .ops
+            .iter()
+            .rposition(|op| {
+                matches!(
+                    op,
+                    EditOp::Crop(_)
+                        | EditOp::CropShape { .. }
+                        | EditOp::Rotate90 { .. }
+                        | EditOp::RotateFree { .. }
+                        | EditOp::FlipHorizontal
+                        | EditOp::FlipVertical
+                        | EditOp::Straighten { .. }
+                        | EditOp::Resize { .. }
+                )
+            })
+            .map_or(0, |index| index + 1);
+        self.ops
+            .iter()
+            .enumerate()
+            .skip(start)
+            .rev()
+            .filter_map(|(index, _)| self.annotation(index).map(|op| (index, op)))
+    }
+
+    fn is_annotation(op: &EditOp) -> bool {
+        matches!(
+            op,
+            EditOp::AnnotateShape { .. }
+                | EditOp::AnnotateStroke { .. }
+                | EditOp::AnnotateLine { .. }
+                | EditOp::AnnotationNumber { .. }
+                | EditOp::Text { .. }
+                | EditOp::OverlayImage { .. }
+        )
+    }
+
+    pub fn has_repair(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, EditOp::LocalRepair(_)))
+    }
+
+    pub fn has_mosaic(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, EditOp::Mosaic { .. } | EditOp::MosaicBrush { .. }))
+    }
+
+    pub fn without_mosaic(&self) -> Result<RgbaImage> {
+        self.replay(SKIP_MOSAIC)
+    }
+
+    pub fn apply(&mut self, op: EditOp) -> Result<()> {
+        let count = self.ops.len();
+        self.apply_next(op)?;
+        if self.ops.len() != count {
+            self.redo.clear();
+        }
         Ok(())
     }
 
-    /// 删除一条标注：写入删除标记后整段重放，删除本身也可撤销。
-    pub fn remove_op(&mut self, target: usize) -> Result<()> {
-        if target >= self.ops.len() {
-            return Err(Error::Edit("要删除的对象不存在".to_owned()));
-        }
-        if matches!(self.ops[target], EditOp::RemoveAnnotation { .. }) {
-            return Err(Error::Edit("该对象已删除".to_owned()));
-        }
-        self.ops.push(EditOp::RemoveAnnotation { target });
-        self.redo.clear();
-        if let Err(error) = self.rebuild() {
-            self.ops.pop();
-            let _ = self.rebuild();
-            return Err(error);
-        }
+    fn apply_next(&mut self, op: EditOp) -> Result<()> {
+        let next = match &op {
+            EditOp::MosaicErase { points, radius } => {
+                if !self.has_mosaic() {
+                    return Ok(());
+                }
+                let baseline = self.without_mosaic()?;
+                let next = mosaic_preview(&self.working, Some(&baseline), points, *radius, 2)?;
+                if next == self.working {
+                    return Ok(());
+                }
+                next
+            }
+            EditOp::RestoreRepair { points, radius } => {
+                if !self.has_repair() {
+                    return Ok(());
+                }
+                let baseline = self.replay(SKIP_REPAIR)?;
+                let next = mosaic_preview(&self.working, Some(&baseline), points, *radius, 2)?;
+                if next == self.working {
+                    return Ok(());
+                }
+                next
+            }
+            EditOp::RemoveAnnotation { target } | EditOp::ReplaceAnnotation { target, .. } => {
+                if self.annotation(*target).is_none() {
+                    return Err(Error::Edit("要编辑的标注不存在".to_owned()));
+                }
+                if let EditOp::ReplaceAnnotation { op, .. } = &op {
+                    if !Self::is_annotation(op) {
+                        return Err(Error::Edit("替换操作必须是标注".to_owned()));
+                    }
+                    if self.annotation(*target) == Some(op) {
+                        return Ok(());
+                    }
+                }
+                self.ops.push(op);
+                match self.rebuild() {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        self.ops.pop();
+                        return Err(error);
+                    }
+                }
+            }
+            _ => op.clone().apply(&self.working)?,
+        };
+        self.working = next;
+        self.ops.push(op);
         Ok(())
+    }
+
+    pub fn remove_op(&mut self, target: usize) -> Result<()> {
+        self.apply(EditOp::RemoveAnnotation { target })
+    }
+
+    pub fn update_annotation(&mut self, target: usize, op: EditOp) -> Result<()> {
+        self.apply(EditOp::ReplaceAnnotation {
+            target,
+            op: Box::new(op),
+        })
     }
 
     pub fn apply_tone(&mut self, params: ToneParams) -> Result<()> {
-        if matches!(self.ops.last(), Some(EditOp::Tone(_))) {
-            self.ops.pop();
-            self.ops.push(EditOp::Tone(params));
-            self.redo.clear();
-            self.rebuild()
+        if matches!(self.ops.last(), Some(EditOp::Tone(_))) && self.ops != self.saved_ops {
+            self.replace_op(self.ops.len() - 1, EditOp::Tone(params))
         } else {
             self.apply(EditOp::Tone(params))
         }
     }
 
-    /// 替换指定历史操作（水印参数实时调整用），不新增撤销步。
     pub fn replace_op(&mut self, index: usize, op: EditOp) -> Result<()> {
-        if index >= self.ops.len() {
+        let Some(previous) = self.ops.get_mut(index) else {
             return Err(Error::Edit("要替换的操作不存在".to_owned()));
+        };
+        if *previous == op {
+            return Ok(());
         }
-        self.ops[index] = op;
+        if matches!(
+            op,
+            EditOp::RemoveAnnotation { .. } | EditOp::ReplaceAnnotation { .. }
+        ) {
+            return Err(Error::Edit("请通过标注编辑命令变更历史".to_owned()));
+        }
+        let previous = std::mem::replace(previous, op);
+        if let Err(error) = self.rebuild() {
+            self.ops[index] = previous;
+            return Err(error);
+        }
         self.redo.clear();
-        self.rebuild()
+        Ok(())
     }
 
     pub fn undo(&mut self) -> Result<()> {
         let Some(op) = self.ops.pop() else {
             return Ok(());
         };
-        self.redo.push(op);
-        self.rebuild()
-    }
-
-    pub fn redo(&mut self) -> Result<()> {
-        let Some(op) = self.redo.pop() else {
-            return Ok(());
-        };
-        if matches!(op, EditOp::RemoveAnnotation { .. }) {
+        if let Err(error) = self.rebuild() {
             self.ops.push(op);
-            return self.rebuild();
+            return Err(error);
         }
-        let next = op.clone().apply(&self.working)?;
-        self.working = next;
-        self.ops.push(op);
+        self.redo.push(op);
         Ok(())
     }
 
-    /// 保存成功后调用：此后只有新的操作才会重新变成“已修改”。
+    pub fn redo(&mut self) -> Result<()> {
+        let Some(op) = self.redo.last().cloned() else {
+            return Ok(());
+        };
+        self.apply_next(op)?;
+        self.redo.pop();
+        Ok(())
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved_ops = self.ops.clone();
     }
 
     fn rebuild(&mut self) -> Result<()> {
-        let mut active: Vec<(usize, &EditOp)> = Vec::with_capacity(self.ops.len());
+        self.working = self.replay(0)?;
+        Ok(())
+    }
+
+    fn replay(&self, skip: usize) -> Result<RgbaImage> {
+        let mut active = vec![None; self.ops.len()];
+        let mut skipped_effects = 0;
         for (index, op) in self.ops.iter().enumerate() {
             match op {
                 EditOp::RemoveAnnotation { target } => {
-                    active.retain(|(slot, _)| slot != target);
+                    let slot = active
+                        .get_mut(*target)
+                        .filter(|_| *target < index)
+                        .ok_or_else(|| Error::Edit("要删除的标注不存在".to_owned()))?;
+                    *slot = None;
                 }
-                _ => active.push((index, op)),
+                EditOp::ReplaceAnnotation { target, op } => {
+                    let slot = active
+                        .get_mut(*target)
+                        .filter(|_| *target < index)
+                        .ok_or_else(|| Error::Edit("要编辑的标注不存在".to_owned()))?;
+                    *slot = Some(op.as_ref());
+                }
+                _ => active[index] = Some(op),
+            }
+            match op {
+                EditOp::MosaicErase { .. } => skipped_effects |= SKIP_MOSAIC,
+                EditOp::RestoreRepair { .. } => skipped_effects |= SKIP_REPAIR,
+                _ => {}
             }
         }
-        let mut image = self.source.clone();
-        for (_, op) in active {
-            image = op.clone().apply(&image)?;
+        // Each eraser copies from the same history with only its own effect removed.
+        // If both tools are used, their baselines can also need the other eraser.
+        let mut versions: [Option<RgbaImage>; 4] = std::array::from_fn(|_| None);
+        for variant in 0..versions.len() {
+            if variant & skip == skip && variant & !(skip | skipped_effects) == 0 {
+                versions[variant] = Some(self.source.clone());
+            }
         }
-        self.working = image;
-        Ok(())
+        for op in active.into_iter().flatten() {
+            for variant in 0..versions.len() {
+                let Some(image) = versions[variant].as_ref() else {
+                    continue;
+                };
+                let next = match op {
+                    EditOp::Mosaic { .. } | EditOp::MosaicBrush { .. }
+                        if variant & SKIP_MOSAIC != 0 =>
+                    {
+                        continue;
+                    }
+                    EditOp::LocalRepair(_) if variant & SKIP_REPAIR != 0 => continue,
+                    EditOp::MosaicErase { points, radius }
+                    | EditOp::RestoreRepair { points, radius } => {
+                        let effect = if matches!(op, EditOp::MosaicErase { .. }) {
+                            SKIP_MOSAIC
+                        } else {
+                            SKIP_REPAIR
+                        };
+                        if variant & effect != 0 {
+                            continue;
+                        }
+                        let Some(baseline) = versions[variant | effect].as_ref() else {
+                            continue;
+                        };
+                        mosaic_preview(image, Some(baseline), points, *radius, 2)?
+                    }
+                    _ => op.clone().apply(image)?,
+                };
+                versions[variant] = Some(next);
+            }
+        }
+        Ok(versions[skip].take().expect("requested replay version"))
     }
 }
 
@@ -1620,6 +2016,163 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    fn directed_line_supports_both_axes_and_short_reversed_arrows() {
+        let source = RgbaImage::from_pixel(48, 48, Rgba([255; 4]));
+        for (start, end, changed) in [
+            ((8, 10), (39, 10), (25, 10)),
+            ((12, 43), (12, 6), (12, 25)),
+            ((31, 26), (12, 26), (14, 28)),
+            ((21, 21), (18, 20), (18, 20)),
+        ] {
+            let image = EditOp::AnnotateLine {
+                start,
+                end,
+                arrow: true,
+                color: [8, 12, 90, 255],
+                thickness: 2,
+                dashed: false,
+            }
+            .apply(&source)
+            .unwrap();
+            assert_ne!(
+                image.get_pixel(changed.0, changed.1),
+                source.get_pixel(changed.0, changed.1)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_mosaic_is_continuous_and_eraser_preserves_later_edits() {
+        let original = RgbaImage::from_fn(80, 64, |x, y| {
+            Rgba([(x * 7 % 256) as u8, (y * 7 % 256) as u8, 0, 255])
+        });
+        let mut doc = EditDoc::new(original.clone());
+        doc.apply(EditOp::MosaicBrush {
+            points: vec![(8, 20), (68, 20)],
+            radius: 6,
+            block: 12,
+        })
+        .unwrap();
+        assert_ne!(doc.working().get_pixel(35, 22), original.get_pixel(35, 22));
+        let line = EditOp::AnnotateLine {
+            start: (4, 20),
+            end: (70, 20),
+            arrow: false,
+            color: [255, 40, 50, 255],
+            thickness: 2,
+            dashed: false,
+        };
+        doc.apply(line).unwrap();
+        doc.apply(EditOp::FlipVertical).unwrap();
+        let before = doc.working().clone();
+        doc.apply(EditOp::MosaicErase {
+            points: vec![(28, 43), (45, 43)],
+            radius: 5,
+        })
+        .unwrap();
+        assert_eq!(doc.working().get_pixel(35, 43), before.get_pixel(35, 43));
+        assert_ne!(doc.working().get_pixel(35, 41), before.get_pixel(35, 41));
+        assert_eq!(doc.working().get_pixel(35, 41), original.get_pixel(35, 22));
+        assert_eq!(doc.working().get_pixel(49, 47), before.get_pixel(49, 47));
+        let erased = doc.working().clone();
+        doc.undo().unwrap();
+        assert_eq!(doc.working(), &before);
+        doc.redo().unwrap();
+        assert_eq!(doc.working(), &erased);
+    }
+
+    #[test]
+    fn transparent_overlay_preserves_the_canvas_and_blends_edges() {
+        let background = RgbaImage::from_pixel(3, 2, Rgba([20, 40, 60, 255]));
+        let pixels = RgbaImage::from_fn(2, 1, |x, _| {
+            Rgba([220, 40, 60, if x == 0 { 0 } else { 128 }])
+        });
+        let out = EditOp::OverlayImage {
+            x: 1,
+            y: 1,
+            pixels: Arc::new(pixels),
+        }
+        .apply(&background)
+        .unwrap();
+        assert_eq!(out.get_pixel(1, 1), background.get_pixel(1, 1));
+        assert!((119..=121).contains(&out.get_pixel(2, 1)[0]));
+        assert_eq!(out.get_pixel(2, 1)[3], 255);
+    }
+
+    #[test]
+    fn annotation_revisions_and_deletion_are_independently_undoable() {
+        let mut doc = EditDoc::new(sample(48, 48));
+        let line = |color| EditOp::AnnotateLine {
+            start: (8, 12),
+            end: (32, 12),
+            arrow: false,
+            color,
+            thickness: 2,
+            dashed: false,
+        };
+        let red = line([255, 0, 0, 255]);
+        let green = line([0, 255, 0, 255]);
+        doc.apply(red.clone()).unwrap();
+        doc.update_annotation(0, green.clone()).unwrap();
+        assert_eq!(doc.annotation(0), Some(&green));
+        assert_eq!(doc.working().get_pixel(22, 12).0, [0, 255, 0, 255]);
+        doc.remove_op(0).unwrap();
+        assert_eq!(doc.annotations().count(), 0);
+        doc.undo().unwrap();
+        assert_eq!(doc.annotation(0), Some(&green));
+        doc.undo().unwrap();
+        assert_eq!(doc.annotation(0), Some(&red));
+        doc.redo().unwrap();
+        doc.redo().unwrap();
+        assert_eq!(doc.annotations().count(), 0);
+    }
+
+    #[test]
+    fn repair_fills_only_its_mask_and_can_be_erased() {
+        let background = Rgba([40, 90, 140, 255]);
+        let foreground = Rgba([200, 30, 90, 255]);
+        let mut image = RgbaImage::from_pixel(25, 25, background);
+        image.put_pixel(12, 12, foreground);
+        image.put_pixel(8, 8, foreground);
+        let mut doc = EditDoc::new(image.clone());
+        let rect = CropRect::new(8, 8, 9, 9).unwrap();
+        doc.apply(EditOp::LocalRepair(RepairRegion::Ellipse(rect)))
+            .unwrap();
+        assert_eq!(doc.working().get_pixel(12, 12), &background);
+        assert_eq!(doc.working().get_pixel(8, 8), &foreground);
+        doc.apply(EditOp::RestoreRepair {
+            points: vec![(12, 12)],
+            radius: 3,
+        })
+        .unwrap();
+        assert_eq!(doc.working(), &image);
+        doc.undo().unwrap();
+        assert_eq!(doc.working().get_pixel(12, 12), &background);
+    }
+
+    #[test]
+    fn failed_history_replacement_preserves_pixels_ops_and_redo() {
+        let mut doc = EditDoc::new(sample(40, 40));
+        doc.apply(EditOp::FlipHorizontal).unwrap();
+        doc.apply(EditOp::FlipVertical).unwrap();
+        doc.undo().unwrap();
+        let original = doc.working().clone();
+        assert!(
+            doc.replace_op(
+                0,
+                EditOp::Resize {
+                    width: 0,
+                    height: 10
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(doc.working(), &original);
+        assert_eq!(doc.ops(), &[EditOp::FlipHorizontal]);
+        assert!(doc.can_redo());
     }
 
     #[test]
@@ -2002,7 +2555,7 @@ mod tests {
             color: [0, 0, 0, 255],
             angle_tenths: 0,
             opacity: 100,
-            bold: false,
+            style: TextStyle::default(),
         }
         .apply(&image)
         .unwrap();
@@ -2027,6 +2580,7 @@ mod tests {
             spacing: 20,
             tile: true,
             bold: false,
+            border: None,
         };
         let out = watermark_text(&image, &params).unwrap();
         let dark = |x0: u32, x1: u32| {
@@ -2064,20 +2618,22 @@ mod tests {
     #[test]
     fn text_rejects_empty_content() {
         let image = sample(8, 8);
-        assert!(EditOp::Text {
-            text: "  ".to_owned(),
-            font: Arc::new(Vec::new()),
-            font_index: 0,
-            x: 0,
-            y: 0,
-            size: 24,
-            color: [0, 0, 0, 255],
-            angle_tenths: 0,
-            opacity: 100,
-            bold: false,
-        }
-        .apply(&image)
-        .is_err());
+        assert!(
+            EditOp::Text {
+                text: "  ".to_owned(),
+                font: Arc::new(Vec::new()),
+                font_index: 0,
+                x: 0,
+                y: 0,
+                size: 24,
+                color: [0, 0, 0, 255],
+                angle_tenths: 0,
+                opacity: 100,
+                style: TextStyle::default(),
+            }
+            .apply(&image)
+            .is_err()
+        );
     }
 
     #[test]
