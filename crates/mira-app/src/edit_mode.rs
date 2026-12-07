@@ -219,17 +219,17 @@ impl AnnotateKind {
 
     fn icon(self) -> &'static str {
         match self {
-            AnnotateKind::Text => "text",
-            AnnotateKind::Rectangle => "rectangle",
-            AnnotateKind::Ellipse => "ellipse",
-            AnnotateKind::Line => "line",
-            AnnotateKind::Arrow => "arrow",
-            AnnotateKind::Brush => "brush",
-            AnnotateKind::Cross => "cross",
-            AnnotateKind::Check => "check",
-            AnnotateKind::Question => "question",
-            AnnotateKind::Number => "number",
-            AnnotateKind::Flag => "flag",
+            AnnotateKind::Text => "tool-text",
+            AnnotateKind::Rectangle => "tool-rectangle",
+            AnnotateKind::Ellipse => "tool-ellipse",
+            AnnotateKind::Line => "tool-line",
+            AnnotateKind::Arrow => "tool-arrow",
+            AnnotateKind::Brush => "tool-brush",
+            AnnotateKind::Cross => "tool-cross",
+            AnnotateKind::Check => "tool-check",
+            AnnotateKind::Question => "tool-question",
+            AnnotateKind::Number => "tool-number",
+            AnnotateKind::Flag => "tool-flag",
         }
     }
 
@@ -4968,6 +4968,7 @@ impl Viewer {
         let mut grid = div().flex().flex_wrap().gap(px(8.)).px(px(16.)).pb(px(16.));
         for kind in ANNOTATE_KINDS {
             let selected = kind == active;
+            // WPS：纯 20px 图标、浅灰底、无常态边框；选中为 2px 主色描边，名称只在悬停气泡里。
             let mut cell = div()
                 .id(kind.id())
                 .w(px(56.))
@@ -4976,39 +4977,23 @@ impl Viewer {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.))
-                .border_1()
+                .border_2()
                 .border_color(if selected {
                     rgb(palette.accent)
                 } else {
-                    rgb(palette.panel_border)
+                    rgba(0x00000000)
                 })
-                .bg(if selected {
-                    tint(palette.accent, 0.10)
-                } else {
-                    tint(palette.text, 0.035)
-                })
-                .text_color(rgb(if selected {
-                    palette.accent
-                } else {
-                    palette.text
-                }))
+                .bg(tint(palette.text, 0.05))
                 .cursor(CursorStyle::PointingHand)
                 .tooltip(move |_, cx| cx.new(|_| EditTooltip(kind.label(), palette)).into())
-                .flex_col()
-                .gap(px(2.))
                 .child(
                     svg()
                         .path(icons::icon_path(kind.icon()))
                         .size(px(20.))
-                        .text_color(rgb(if selected {
-                            palette.accent
-                        } else {
-                            palette.text
-                        })),
-                )
-                .child(div().text_size(px(10.)).child(kind.label()));
+                        .text_color(rgb(palette.text)),
+                );
             if !selected {
-                cell = cell.hover(|style| style.border_color(rgb(palette.accent)));
+                cell = cell.hover(|style| style.bg(tint(palette.text, 0.09)));
             }
             grid = grid.child(cell.on_click(cx.listener(move |this, _, _, cx| {
                 this.set_annotate_kind(kind, cx);

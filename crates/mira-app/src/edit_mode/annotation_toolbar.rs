@@ -473,7 +473,7 @@ impl Viewer {
             }
             AnnotateKind::Brush => {
                 row = row
-                    .child(annotation_toolbar_icon("brush", palette))
+                    .child(annotation_toolbar_icon("tool-brush", palette))
                     .child(self.annotation_field(
                         frame,
                         Property::StrokeWidth,
@@ -515,26 +515,17 @@ impl Viewer {
                     ));
             }
         }
-        if editing || editor.selected_annotation().is_some() {
-            let (label, help) = if editing {
-                ("完成", "完成文字编辑 (Enter)")
-            } else {
-                ("删除", "删除标注 (Delete)")
-            };
+        if editing {
             row = row.child(annotation_divider(palette)).child(
-                annotation_control("annotation-action", help, false, palette)
+                annotation_control("annotation-action", "完成文字编辑 (Enter)", false, palette)
                     .px(px(7.))
-                    .text_color(rgb(if editing { palette.accent } else { palette.muted }))
-                    .child(label)
+                    .text_color(rgb(palette.accent))
+                    .child("完成")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(editor) = this.editor.as_mut() {
                             editor.annotation_picker = None;
                         }
-                        if editing {
-                            this.commit_annotation_text(Some(window), cx);
-                        } else {
-                            this.delete_selected_annotation(cx);
-                        }
+                        this.commit_annotation_text(Some(window), cx);
                     })),
             );
         }
@@ -839,28 +830,33 @@ fn annotation_divider(palette: Palette) -> gpui::Div {
 }
 
 fn annotation_swatch(color: Option<[u8; 4]>, palette: Palette) -> gpui::Div {
-    let mut sample = div()
+    let sample = div()
         .size(px(15.))
         .flex()
         .items_center()
         .justify_center()
+        .overflow_hidden()
         .rounded(px(3.))
-        .border_1()
-        .border_color(tint(palette.text, 0.18));
+        .border_1();
     if let Some(color) = color {
-        sample = sample.bg(annotation_color(color));
+        sample
+            .border_color(tint(palette.text, 0.18))
+            .bg(annotation_color(color))
     } else {
-        sample = sample.child(
-            svg()
-                .path(icons::icon_path("grid"))
-                .size(px(10.))
-                .text_color(rgb(palette.muted)),
-        );
+        sample
+            .border_color(tint(palette.text, 0.34))
+            .bg(rgb(0xFFFFFF))
+            .child(
+                svg()
+                    .path(icons::icon_path("no-fill"))
+                    .size_full()
+                    .text_color(rgb(0xF34645)),
+            )
     }
-    sample
 }
 
 /// 色板里的小色块比触发控件里的 15px 预览更大；选中时外圈套 2px 主色描边。
+/// 「无填充」采用与 WPS `noFill.svg` 一致的白底圆角框 + 红色对角斜杠。
 fn annotation_palette_swatch(
     color: Option<[u8; 4]>,
     selected: bool,
@@ -871,19 +867,24 @@ fn annotation_palette_swatch(
         .flex()
         .items_center()
         .justify_center()
+        .overflow_hidden()
         .rounded(px(4.))
-        .border_1()
-        .border_color(tint(palette.text, 0.18));
-    if let Some(color) = color {
-        sample = sample.bg(annotation_color(color));
+        .border_1();
+    sample = if let Some(color) = color {
+        sample
+            .border_color(tint(palette.text, 0.18))
+            .bg(annotation_color(color))
     } else {
-        sample = sample.child(
-            svg()
-                .path(icons::icon_path("grid"))
-                .size(px(12.))
-                .text_color(rgb(palette.muted)),
-        );
-    }
+        sample
+            .border_color(tint(palette.text, 0.34))
+            .bg(rgb(0xFFFFFF))
+            .child(
+                svg()
+                    .path(icons::icon_path("no-fill"))
+                    .size_full()
+                    .text_color(rgb(0xF34645)),
+            )
+    };
     div()
         .size(px(26.))
         .flex()

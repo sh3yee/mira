@@ -751,80 +751,72 @@ fn annotate_shape(
                 draw_line(&mut out, wing, (right, bottom), thickness, color);
             }
         }
-        AnnotationShape::Cross => {
-            draw_line(&mut out, (left, top), (right, bottom), thickness, color);
-            draw_line(&mut out, (right, top), (left, bottom), thickness, color);
-        }
-        AnnotationShape::Check => draw_polyline(
-            &mut out,
-            &[
-                (left, top + height * 0.55),
-                (left + width * 0.38, bottom),
-                (right, top + height * 0.1),
-            ],
-            thickness,
-            color,
-        ),
-        AnnotationShape::Question => {
-            let radius = width.min(height) * 0.25;
-            let arc_center = (cx, top + height * 0.32);
-            draw_arc(
-                &mut out,
-                arc_center,
-                radius,
-                -std::f32::consts::FRAC_PI_2,
-                std::f32::consts::FRAC_PI_2,
-                thickness,
-                color,
-            );
-            draw_line(
-                &mut out,
-                (cx, arc_center.1 + radius),
-                (cx, top + height * 0.72),
-                thickness,
-                color,
-            );
-            draw_disc(&mut out, cx, bottom - height * 0.12, t * 0.5, color);
+        AnnotationShape::Cross
+        | AnnotationShape::Check
+        | AnnotationShape::Question
+        | AnnotationShape::Flag => {
+            // WPS：实心彩色圆徽章 + 内部反色矢量图标；线宽不参与，尺寸随徽章。
+            let (bx, by, r) = badge_base(&mut out, rect, color);
+            let glyph = badge_glyph_color(color);
+            let stroke = ((r * 0.16).round() as u32).max(1);
+            match shape {
+                AnnotationShape::Cross => {
+                    let d = r * 0.34;
+                    draw_line(&mut out, (bx - d, by - d), (bx + d, by + d), stroke, glyph);
+                    draw_line(&mut out, (bx + d, by - d), (bx - d, by + d), stroke, glyph);
+                }
+                AnnotationShape::Check => draw_polyline(
+                    &mut out,
+                    &[
+                        (bx - r * 0.38, by + r * 0.02),
+                        (bx - r * 0.1, by + r * 0.3),
+                        (bx + r * 0.4, by - r * 0.3),
+                    ],
+                    stroke,
+                    glyph,
+                ),
+                AnnotationShape::Question => {
+                    let radius = r * 0.3;
+                    let center = (bx, by - r * 0.22);
+                    draw_arc(
+                        &mut out,
+                        center,
+                        radius,
+                        std::f32::consts::PI,
+                        std::f32::consts::PI * 2.5,
+                        stroke,
+                        glyph,
+                    );
+                    draw_line(
+                        &mut out,
+                        (bx, center.1 + radius),
+                        (bx, by + r * 0.14),
+                        stroke,
+                        glyph,
+                    );
+                    draw_disc(&mut out, bx, by + r * 0.46, (r * 0.1).max(0.8), glyph);
+                }
+                _ => {
+                    let pole = bx - r * 0.2;
+                    draw_line(
+                        &mut out,
+                        (pole, by - r * 0.42),
+                        (pole, by + r * 0.42),
+                        stroke,
+                        glyph,
+                    );
+                    fill_triangle(
+                        &mut out,
+                        (pole, by - r * 0.42),
+                        (bx + r * 0.42, by - r * 0.1),
+                        (pole, by + r * 0.22),
+                        glyph,
+                    );
+                }
+            }
         }
         AnnotationShape::Number => {
-            let stem_x = cx;
-            draw_line(
-                &mut out,
-                (stem_x, top + height * 0.12),
-                (stem_x, bottom - height * 0.12),
-                thickness,
-                color,
-            );
-            draw_line(
-                &mut out,
-                (stem_x, top + height * 0.12),
-                (stem_x - width * 0.18, top + height * 0.3),
-                thickness,
-                color,
-            );
-            draw_line(
-                &mut out,
-                (stem_x - width * 0.22, bottom - height * 0.12),
-                (stem_x + width * 0.22, bottom - height * 0.12),
-                thickness,
-                color,
-            );
-        }
-        AnnotationShape::Flag => {
-            draw_line(
-                &mut out,
-                (left + width * 0.2, top),
-                (left + width * 0.2, bottom),
-                thickness,
-                color,
-            );
-            fill_triangle(
-                &mut out,
-                (left + width * 0.2, top),
-                (right, top + height * 0.25),
-                (left + width * 0.2, top + height * 0.5),
-                color,
-            );
+            badge_base(&mut out, rect, color);
         }
         AnnotationShape::Text => {
             // 文字工具先画一个可辨识的 T 占位字形；接入字体后替换为真实字形。
@@ -852,6 +844,25 @@ pub const MAX_MOSAIC_BLOCK: u32 = 128;
 /// 马赛克画笔半径上限（图像像素）。
 pub const MAX_MOSAIC_RADIUS: u32 = 100;
 
+/// 画实心圆徽章，返回 (圆心x, 圆心y, 半径)。
+fn badge_base(image: &mut RgbaImage, rect: CropRect, color: [u8; 4]) -> (f32, f32, f32) {
+    let cx = rect.x as f32 + rect.width as f32 * 0.5;
+    let cy = rect.y as f32 + rect.height as f32 * 0.5;
+    let r = (rect.width.min(rect.height) as f32 * 0.5 - 0.5).max(1.0);
+    draw_disc(image, cx, cy, r, color);
+    (cx, cy, r)
+}
+
+/// 徽章内图标颜色：深底用白色，浅底（如白色标签）用 #1A1A1A。
+fn badge_glyph_color(color: [u8; 4]) -> [u8; 4] {
+    let luma = 0.299 * f32::from(color[0]) + 0.587 * f32::from(color[1]) + 0.114 * f32::from(color[2]);
+    if luma > 190.0 {
+        [26, 26, 26, 255]
+    } else {
+        [255, 255, 255, 255]
+    }
+}
+
 fn annotation_number(
     image: &RgbaImage,
     rect: CropRect,
@@ -871,22 +882,12 @@ fn annotation_number(
         [7, 5, 7, 5, 7],
         [7, 5, 7, 1, 7],
     ];
+    let _ = thickness;
     let mut out = image.clone();
     let diameter = rect.width.min(rect.height) as f32;
-    let center = (
-        rect.x as f32 + rect.width as f32 / 2.0,
-        rect.y as f32 + rect.height as f32 / 2.0,
-    );
-    let border = thickness.min((diameter / 8.0).max(1.0) as u32);
-    draw_arc(
-        &mut out,
-        center,
-        diameter * 0.43,
-        0.0,
-        std::f32::consts::TAU,
-        border,
-        color,
-    );
+    let (cx, cy, _) = badge_base(&mut out, rect, color);
+    let center = (cx, cy);
+    let glyph = badge_glyph_color(color);
     let text = number.to_string();
     let columns = text.len() * 4 - 1;
     let cell = (diameter * 0.55 / columns.max(5) as f32).max(0.5);
@@ -903,7 +904,7 @@ fn annotation_number(
                         origin.0 + (digit * 4 + column) as f32 * cell + cell / 2.0,
                         origin.1 + row as f32 * cell + cell / 2.0,
                         cell * 0.66,
-                        color,
+                        glyph,
                     );
                 }
             }
