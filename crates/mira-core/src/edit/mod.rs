@@ -691,11 +691,37 @@ fn annotate_shape(
                         _ => (false, false),
                     };
                     if border {
-                        let along = if (px - left).min(right - px) < (py - top).min(bottom - py)
-                        {
-                            py - top
-                        } else {
-                            px - left
+                        // 虚线的相位必须沿周长量（矩形按四条边推进，椭圆按角度折算弧长）。
+                        // 之前用“到最近边的距离”当相位：边框厚度 t 远小于 dash_unit，
+                        // 整条边都落在同一个相位上，虚线就退化成实线了。
+                        let along = match shape {
+                            AnnotationShape::Rectangle => {
+                                let dt = py - top;
+                                let db = bottom - py;
+                                let dl = px - left;
+                                let dr = right - px;
+                                let nearest = dt.min(db).min(dl).min(dr);
+                                if nearest == dt {
+                                    px - left
+                                } else if nearest == dr {
+                                    width + (py - top)
+                                } else if nearest == db {
+                                    width + height + (right - px)
+                                } else {
+                                    width * 2.0 + height + (bottom - py)
+                                }
+                            }
+                            AnnotationShape::Ellipse => {
+                                let theta = ((py - cy) / ry.max(f32::EPSILON))
+                                    .atan2((px - cx) / rx.max(f32::EPSILON));
+                                let theta = if theta < 0.0 {
+                                    theta + std::f32::consts::TAU
+                                } else {
+                                    theta
+                                };
+                                theta * (rx + ry) * 0.5
+                            }
+                            _ => 0.0,
                         };
                         let visible = !dashed || ((along / dash_unit) as i32) % 2 == 0;
                         if visible {
@@ -2473,6 +2499,22 @@ mod tests {
             .filter(|x| dashed.get_pixel(*x, 2)[1] != 255)
             .count();
         assert!(painted > 0 && painted < 16);
+        // 虚线必须真的断开：顶边至少有一个着色段和一个留白段。
+        assert!(
+            (2..18).any(|x| dashed.get_pixel(x, 2)[1] != 255),
+            "虚线顶边没有任何着色像素"
+        );
+        assert!(
+            (2..18).any(|x| dashed.get_pixel(x, 2) == image.get_pixel(x, 2)),
+            "虚线顶边没有断开"
+        );
+        // 实线同一行必须整段连续，防止把“画不出来”误判为虚线。
+        assert_eq!(
+            (2..18)
+                .filter(|x| filled.get_pixel(*x, 2)[1] != 255)
+                .count(),
+            16
+        );
     }
 
     #[test]
@@ -2491,6 +2533,30 @@ mod tests {
         assert_eq!(out.get_pixel(10, 0)[2], 255);
         assert_eq!(out.get_pixel(10, 10), image.get_pixel(10, 10));
         assert_eq!(out.get_pixel(0, 0), image.get_pixel(0, 0));
+
+        // 虚线椭圆同样必须沿圆周断开：按 0.85 半径采样一圈，着色与留白都要有。
+        let dashed = EditOp::AnnotateShape {
+            rect: CropRect::new(0, 0, 20, 20).unwrap(),
+            shape: AnnotationShape::Ellipse,
+            color: [0, 0, 255, 255],
+            thickness: 3,
+            fill: None,
+            dashed: true,
+        }
+        .apply(&image)
+        .unwrap();
+        let (mut painted, mut blank) = (0, 0);
+        for step in 0..72 {
+            let angle = std::f32::consts::TAU * step as f32 / 72.0;
+            let x = (10.0 + 8.5 * angle.cos()) as u32;
+            let y = (10.0 + 8.5 * angle.sin()) as u32;
+            if dashed.get_pixel(x, y)[2] == 255 {
+                painted += 1;
+            } else {
+                blank += 1;
+            }
+        }
+        assert!(painted > 0 && blank > 0, "虚线椭圆没有断开：{painted} 着色 / {blank} 留白");
     }
 
     #[test]

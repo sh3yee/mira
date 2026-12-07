@@ -21,7 +21,7 @@ use crate::theme::Palette;
 use crate::{Viewer, center_next_dialog, chrome, icons};
 
 mod annotation_toolbar;
-use annotation_toolbar::AnnotationPicker;
+use annotation_toolbar::{AnnotationPicker, AnnotationTriggerBounds};
 
 pub(crate) const BAR_H: f32 = 42.0;
 /// 最右侧一级工具竖轨与 header 同厚，避免竖轨看起来比顶栏粗。
@@ -865,6 +865,7 @@ pub(crate) struct EditSession {
     annotation_preview: Option<AnnotationPreview>,
     annotation_menu: Option<(f32, f32)>,
     annotation_picker: Option<AnnotationPicker>,
+    annotation_triggers: AnnotationTriggerBounds,
     text_edit: Option<TextEdit>,
     fonts: Vec<(&'static str, Arc<Vec<u8>>)>,
     mosaic_size: u32,
@@ -1032,6 +1033,7 @@ impl EditSession {
             annotation_preview: None,
             annotation_menu: None,
             annotation_picker: None,
+            annotation_triggers: AnnotationTriggerBounds::default(),
             text_edit: None,
             fonts: load_edit_fonts(),
             mosaic_size: 20,
@@ -8206,12 +8208,18 @@ impl Viewer {
                                 }
                             }
                             let dash = (thickness * 2.5).max(4.0);
-                            let dashes = [px(dash), px(dash)];
-                            if let Some(path) = shape_outline_path_with_dash(
+                            if dashed {
+                                paint_dashed_polygon(
+                                    &shape_points(shape, stroke_rect),
+                                    thickness,
+                                    color,
+                                    dash,
+                                    window,
+                                );
+                            } else if let Some(path) = shape_outline_path(
                                 shape,
                                 stroke_rect,
                                 thickness,
-                                if dashed { &dashes } else { &[] },
                             ) {
                                 window.paint_path(path, color);
                             }
@@ -8706,6 +8714,55 @@ fn polyline_path(points: &[(f32, f32)], width: f32) -> Option<gpui::Path<Pixels>
         builder.line_to(point(px(*x), px(*y)));
     }
     builder.build().ok()
+}
+
+/// 按屏幕像素切分折线，逐段描边。GPUI 的 `dash_array` 只作用于单条 path，
+/// 在矩形/椭圆这种闭合路径上不稳定；手动画短线能保证拖动预览和最终纹理一致。
+fn paint_dashed_polygon(
+    points: &[(f32, f32)],
+    width: f32,
+    color: gpui::Hsla,
+    dash: f32,
+    window: &mut Window,
+) {
+    if points.len() < 2 || dash <= 0.0 {
+        return;
+    }
+    let mut on = true;
+    let mut remaining = dash;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let length = dx.hypot(dy);
+        if length <= f32::EPSILON {
+            continue;
+        }
+        let mut along = 0.0;
+        while along < length {
+            let step = remaining.min(length - along);
+            if on {
+                let start = along / length;
+                let end = (along + step) / length;
+                if let Some(path) = polyline_path(
+                    &[
+                        (a.0 + dx * start, a.1 + dy * start),
+                        (a.0 + dx * end, a.1 + dy * end),
+                    ],
+                    width,
+                ) {
+                    window.paint_path(path, color);
+                }
+            }
+            along += step;
+            remaining -= step;
+            if remaining <= f32::EPSILON {
+                on = !on;
+                remaining = dash;
+            }
+        }
+    }
 }
 
 fn crop_handle_at(crop: CropRectF, point: (f32, f32), geom: EditGeom) -> Option<DragKind> {
